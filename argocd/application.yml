@@ -1,0 +1,23 @@
+# Aplicación de Argo CD: sincroniza automáticamente la carpeta k8s/ del repositorio
+# con el namespace "parkspot" del clúster.
+#   kubectl apply -f argocd/application.yml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: parkspot
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/JudithFogacho/ParkSpot-Sistemas-Distribuidos-G2.git
+    targetRevision: main
+    path: k8s
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: parkspot
+  syncPolicy:
+    automated:
+      prune: true     # elimina del clúster lo que se borre del repositorio
+      selfHeal: true  # revierte cambios manuales hechos fuera de Git
+    syncOptions:
+      - CreateNamespace=true

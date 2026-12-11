@@ -1,0 +1,27 @@
+# Escalado horizontal automático del gateway: 2–5 réplicas, objetivo 50 % de CPU
+# (calculado sobre requests.cpu = 100m). Requiere Metrics Server.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: parkspot-gateway
+  namespace: parkspot
+  labels:
+    app: parkspot
+    component: gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: parkspot-gateway
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 60
