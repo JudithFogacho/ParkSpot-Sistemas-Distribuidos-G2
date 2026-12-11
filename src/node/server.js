@@ -11,6 +11,7 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import {
   loadLots, paths, sendJson, readBody, fetchJson, makeLogger, writeJsonAtomic, sleep, rand,
 } from '../shared/util.js';
@@ -27,6 +28,9 @@ const HOST = process.env.HOST || '0.0.0.0';
 // Se admiten varios gateways separados por coma (replicación del agregador).
 const GATEWAY_URLS = (process.env.GATEWAY_URLS || process.env.GATEWAY_URL || 'http://localhost:3000')
   .split(',').map((s) => s.trim()).filter(Boolean);
+// En Kubernetes el gateway puede tener N réplicas (HPA). Con GATEWAY_DNS=<servicio-headless>:<puerto>
+// el nodo resuelve en cada heartbeat la IP de TODAS las réplicas y les envía el snapshot a cada una.
+const GATEWAY_DNS = process.env.GATEWAY_DNS || '';
 const SELF_URL = process.env.SELF_URL || `http://localhost:${PORT}`;
 const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS || 2000);
 const SENSOR_MIN_MS = Number(process.env.SENSOR_MIN_MS || 2500);
@@ -140,6 +144,17 @@ function expireReservations() {
 }
 
 // ── Heartbeats al gateway ────────────────────────────────────────────────────
+async function gatewayTargets() {
+  if (!GATEWAY_DNS) return GATEWAY_URLS;
+  const [host, port = '3000'] = GATEWAY_DNS.split(':');
+  try {
+    const addrs = await dns.lookup(host, { all: true, family: 4 });
+    return addrs.map((a) => `http://${a.address}:${port}`);
+  } catch {
+    return GATEWAY_URLS; // sin réplicas resolubles aún: se usa la lista estática
+  }
+}
+
 let pushing = false;
 let pushAgain = false;
 async function pushSnapshot() {
@@ -154,7 +169,8 @@ async function pushSnapshot() {
         await sleep(rand(300, 2500));    // latencia alta
       }
       const body = { url: SELF_URL, snapshot: snapshot() };
-      await Promise.all(GATEWAY_URLS.map((g) =>
+      const targets = await gatewayTargets();
+      await Promise.all(targets.map((g) =>
         fetchJson(`${g}/internal/sync`, { method: 'POST', body, timeoutMs: 2000 }).catch(() => null)));
     } while (pushAgain);
   } finally {

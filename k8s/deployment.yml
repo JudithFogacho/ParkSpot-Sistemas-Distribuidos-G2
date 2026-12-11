@@ -1,0 +1,58 @@
+# Deployment de la aplicación web ParkSpot (gateway: interfaz web + API).
+# Escalado horizontal por el HPA (hpa.yml) entre 2 y 5 réplicas.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parkspot-gateway
+  namespace: parkspot
+  labels:
+    app: parkspot
+    component: gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: parkspot
+      component: gateway
+  template:
+    metadata:
+      labels:
+        app: parkspot
+        component: gateway
+    spec:
+      containers:
+        - name: gateway
+          image: parkspot:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["node", "src/gateway/server.js"]
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: PORT
+              value: "3000"
+            - name: GATEWAY_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_URLS
+              value: "UC=http://parkspot-node-uc:4001,CC=http://parkspot-node-cc:4002,HM=http://parkspot-node-hm:4003"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /api/lots
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/lots
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
