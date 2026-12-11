@@ -1,0 +1,50 @@
+# Despliegue BLUE-GREEN del gateway de ParkSpot con Argo Rollouts.
+# La versión nueva (green) se levanta completa detrás del Service de preview;
+# los usuarios siguen en la activa (blue) hasta que se promueve manualmente.
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: parkspot-bluegreen
+  namespace: parkspot
+  labels:
+    app: parkspot-bluegreen
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: parkspot-bluegreen
+  template:
+    metadata:
+      labels:
+        app: parkspot-bluegreen
+    spec:
+      containers:
+        - name: gateway
+          image: parkspot:1.0.0   # v1. Nueva versión: parkspot:2.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["node", "src/gateway/server.js"]
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: PORT
+              value: "3000"
+            - name: GATEWAY_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_URLS
+              value: "UC=http://parkspot-node-uc:4001,CC=http://parkspot-node-cc:4002,HM=http://parkspot-node-hm:4003"
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 5
+  strategy:
+    blueGreen:
+      activeService: parkspot-bluegreen          # tráfico de los usuarios
+      previewService: parkspot-bluegreen-preview # versión nueva, para validarla
+      autoPromotionEnabled: false                # promoción MANUAL
+      scaleDownDelaySeconds: 120                 # blue sigue viva 2 min tras promover (rollback rápido)

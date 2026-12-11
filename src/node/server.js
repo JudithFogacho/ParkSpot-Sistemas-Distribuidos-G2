@@ -28,7 +28,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 // Se admiten varios gateways separados por coma (replicación del agregador).
 const GATEWAY_URLS = (process.env.GATEWAY_URLS || process.env.GATEWAY_URL || 'http://localhost:3000')
   .split(',').map((s) => s.trim()).filter(Boolean);
-// En Kubernetes el gateway puede tener N réplicas (HPA). Con GATEWAY_DNS=<servicio-headless>:<puerto>
+// En Kubernetes el gateway puede tener N réplicas (HPA). Con GATEWAY_DNS=<servicio-headless>:<puerto>[,...]
 // el nodo resuelve en cada heartbeat la IP de TODAS las réplicas y les envía el snapshot a cada una.
 const GATEWAY_DNS = process.env.GATEWAY_DNS || '';
 const SELF_URL = process.env.SELF_URL || `http://localhost:${PORT}`;
@@ -146,13 +146,18 @@ function expireReservations() {
 // ── Heartbeats al gateway ────────────────────────────────────────────────────
 async function gatewayTargets() {
   if (!GATEWAY_DNS) return GATEWAY_URLS;
-  const [host, port = '3000'] = GATEWAY_DNS.split(':');
-  try {
-    const addrs = await dns.lookup(host, { all: true, family: 4 });
-    return addrs.map((a) => `http://${a.address}:${port}`);
-  } catch {
-    return GATEWAY_URLS; // sin réplicas resolubles aún: se usa la lista estática
-  }
+  // Admite varios servicios headless separados por coma (p. ej. gateway + Rollouts).
+  const groups = await Promise.all(GATEWAY_DNS.split(',').map((s) => s.trim()).filter(Boolean).map(async (entry) => {
+    const [host, port = '3000'] = entry.split(':');
+    try {
+      const addrs = await dns.lookup(host, { all: true, family: 4 });
+      return addrs.map((a) => `http://${a.address}:${port}`);
+    } catch {
+      return []; // servicio sin réplicas todavía
+    }
+  }));
+  const targets = [...new Set(groups.flat())];
+  return targets.length ? targets : GATEWAY_URLS;
 }
 
 let pushing = false;

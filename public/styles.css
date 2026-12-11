@@ -45,6 +45,9 @@ svg.i { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none;
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px; letter-spacing: -.02em; }
 .brand-mark { width: 32px; height: 32px; border-radius: 10px; background: var(--primary); color: #fff; display: grid; place-items: center; font-weight: 800; }
 .topbar nav { display: flex; gap: 6px; align-items: center; }
+.version-pill { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: #e8eefc; color: #2747a8; }
+.version-pill:empty { display: none; }
+.version-pill[data-major="2"] { background: #e3f6ea; color: #17733b; }
 .navlink { font-size: 14px; font-weight: 600; color: var(--muted); padding: 8px 12px; border-radius: 10px; display: inline-flex; align-items: center; gap: 6px; }
 .navlink:hover { background: #fff; color: var(--ink); }
 .conn-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted); padding: 6px 10px; border-radius: 999px; background: #fff; border: 1px solid var(--line); }
