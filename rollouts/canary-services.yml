@@ -1,0 +1,54 @@
+# Service principal: selecciona TODOS los pods del Rollout, así el tráfico se reparte
+# según la proporción de réplicas v1 / v2 (20 %, 40 %, ...).
+apiVersion: v1
+kind: Service
+metadata:
+  name: parkspot-canary
+  namespace: parkspot
+spec:
+  type: NodePort
+  selector:
+    app: parkspot-canary
+  ports:
+    - { name: http, port: 80, targetPort: 3000, nodePort: 30190 }
+---
+# Solo la versión NUEVA (Argo Rollouts le añade el hash del ReplicaSet canary):
+# sirve para validar manualmente v2 antes de promoverla.
+apiVersion: v1
+kind: Service
+metadata:
+  name: parkspot-canary-preview
+  namespace: parkspot
+spec:
+  type: NodePort
+  selector:
+    app: parkspot-canary
+  ports:
+    - { name: http, port: 80, targetPort: 3000, nodePort: 30191 }
+---
+# Solo la versión ESTABLE.
+apiVersion: v1
+kind: Service
+metadata:
+  name: parkspot-canary-stable
+  namespace: parkspot
+spec:
+  type: ClusterIP
+  selector:
+    app: parkspot-canary
+  ports:
+    - { name: http, port: 80, targetPort: 3000 }
+---
+# Headless: los nodos de estacionamiento envían su heartbeat a cada pod del Rollout.
+apiVersion: v1
+kind: Service
+metadata:
+  name: parkspot-canary-headless
+  namespace: parkspot
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: parkspot-canary
+  ports:
+    - { name: http, port: 3000, targetPort: 3000 }

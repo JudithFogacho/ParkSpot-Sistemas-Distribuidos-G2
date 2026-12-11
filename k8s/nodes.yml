@@ -42,7 +42,7 @@ spec:
             - { name: PORT, value: "4001" }
             - { name: DATA_DIR, value: /data }
             - { name: SELF_URL, value: "http://parkspot-node-uc:4001" }
-            - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000" }
+            - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000,parkspot-canary-headless:3000,parkspot-bluegreen-headless:3000" }
             - { name: GATEWAY_URLS, value: "http://parkspot-gateway" }
           resources:
             requests: { cpu: 50m, memory: 64Mi }
@@ -107,7 +107,7 @@ spec:
             - { name: PORT, value: "4002" }
             - { name: DATA_DIR, value: /data }
             - { name: SELF_URL, value: "http://parkspot-node-cc:4002" }
-            - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000" }
+            - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000,parkspot-canary-headless:3000,parkspot-bluegreen-headless:3000" }
             - { name: GATEWAY_URLS, value: "http://parkspot-gateway" }
           resources:
             requests: { cpu: 50m, memory: 64Mi }
@@ -172,7 +172,7 @@ spec:
             - { name: PORT, value: "4003" }
             - { name: DATA_DIR, value: /data }
             - { name: SELF_URL, value: "http://parkspot-node-hm:4003" }
-            - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000" }
+            - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000,parkspot-canary-headless:3000,parkspot-bluegreen-headless:3000" }
             - { name: GATEWAY_URLS, value: "http://parkspot-gateway" }
           resources:
             requests: { cpu: 50m, memory: 64Mi }

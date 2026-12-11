@@ -22,6 +22,10 @@ const STALE_MS = Number(process.env.STALE_MS || 15000);
 const FORWARD_TIMEOUT_MS = Number(process.env.FORWARD_TIMEOUT_MS || 2500);
 const MAX_RETRIES = Number(process.env.MAX_RETRIES || 3);
 const GATEWAY_ID = process.env.GATEWAY_ID || 'gw-1';
+// Versión de la imagen (se fija al construirla: --build-arg APP_VERSION=2.0.0).
+const APP_VERSION = process.env.APP_VERSION || '1.0.0';
+// Simulación de un defecto en una versión nueva: fracción de peticiones /api/* que fallan con 500.
+const FAULT_RATE = Math.min(1, Math.max(0, Number(process.env.FAULT_RATE || 0)));
 
 const log = makeLogger(`gateway ${GATEWAY_ID}`);
 const lots = loadLots();
@@ -187,6 +191,12 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   try {
+    if (p.startsWith('/api/') && p !== '/api/events' && Math.random() < FAULT_RATE) {
+      return sendJson(res, 500, { error: 'FALLO_SIMULADO', version: APP_VERSION, pod: GATEWAY_ID });
+    }
+    if (req.method === 'GET' && p === '/api/version') {
+      return sendJson(res, 200, { version: APP_VERSION, pod: GATEWAY_ID });
+    }
     // Heartbeat de un nodo
     if (req.method === 'POST' && p === '/internal/sync') {
       const { snapshot, url: nodeUrl } = await readBody(req);

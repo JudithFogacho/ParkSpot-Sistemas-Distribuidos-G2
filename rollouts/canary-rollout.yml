@@ -1,0 +1,58 @@
+# Despliegue progresivo CANARY del gateway de ParkSpot con Argo Rollouts.
+# 5 réplicas → cada 20 % de tráfico equivale a 1 pod (sin service mesh, el peso
+# se aplica por número de réplicas detrás del Service "parkspot-canary").
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: parkspot-canary
+  namespace: parkspot
+  labels:
+    app: parkspot-canary
+spec:
+  replicas: 5
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: parkspot-canary
+  template:
+    metadata:
+      labels:
+        app: parkspot-canary
+    spec:
+      containers:
+        - name: gateway
+          image: parkspot:1.0.0   # v1. Nueva versión: parkspot:2.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["node", "src/gateway/server.js"]
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: PORT
+              value: "3000"
+            - name: GATEWAY_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_URLS
+              value: "UC=http://parkspot-node-uc:4001,CC=http://parkspot-node-cc:4002,HM=http://parkspot-node-hm:4003"
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 5
+  strategy:
+    canary:
+      canaryService: parkspot-canary-preview   # solo pods de la versión nueva
+      stableService: parkspot-canary-stable     # solo pods de la versión estable
+      steps:
+        - setWeight: 20
+        - pause: {}                 # pausa indefinida: validar v2 y promover a mano
+        - setWeight: 40
+        - pause: { duration: 2m }   # ventana de 2 min para validar (o promover antes)
+        - setWeight: 60
+        - pause: { duration: 2m }
+        - setWeight: 80
+        - pause: {}                 # última validación manual antes del 100 %
+        # al terminar los pasos → 100 % (la nueva versión pasa a ser la estable)

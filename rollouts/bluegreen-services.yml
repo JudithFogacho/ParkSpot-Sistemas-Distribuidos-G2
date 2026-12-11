@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: parkspot-bluegreen
+  namespace: parkspot
+spec:
+  type: NodePort
+  selector:
+    app: parkspot-bluegreen
+  ports:
+    - { name: http, port: 80, targetPort: 3000, nodePort: 30290 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parkspot-bluegreen-preview
+  namespace: parkspot
+spec:
+  type: NodePort
+  selector:
+    app: parkspot-bluegreen
+  ports:
+    - { name: http, port: 80, targetPort: 3000, nodePort: 30291 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parkspot-bluegreen-headless
+  namespace: parkspot
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: parkspot-bluegreen
+  ports:
+    - { name: http, port: 3000, targetPort: 3000 }

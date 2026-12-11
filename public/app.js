@@ -550,3 +550,12 @@ async function renderConfirm(code) {
 // ── Inicio ────────────────────────────────────────────────────────────────────
 fetch('/api/lots').then((r) => r.json()).then((lots) => { store.lots = lots; route(); }).catch(() => route());
 connect();
+
+// Versión desplegada (útil para ver Canary / Blue-Green con Argo Rollouts).
+fetch('/api/version').then((r) => r.json()).then(({ version, pod }) => {
+  const el = document.getElementById('app-version');
+  if (!el || !version) return;
+  el.textContent = `v${version}`;
+  el.dataset.major = version.split('.')[0];
+  el.title = `Versión ${version} · pod ${pod}`;
+}).catch(() => {});
