@@ -10,6 +10,16 @@ Este directorio contiene dos recursos `Rollout`, uno por estrategia, que se usan
 | `bluegreen-services.yml` | `parkspot-bluegreen` (activo, NodePort 30290), `parkspot-bluegreen-preview` (NodePort 30291) y un Service headless. |
 | `traffic.sh` | Envía N peticiones a un Service y cuenta qué versión respondió y cuántas fallaron. |
 
+## Levantar todo de una vez
+
+`scripts/k8s.sh` arranca Minikube y el Metrics Server, carga las imágenes v1, v2 y v2.1, espera a que Argo CD sincronice, crea los Rollouts y abre las interfaces de Argo CD (https://localhost:8443) y de Argo Rollouts (http://localhost:3100):
+
+```bash
+scripts/k8s.sh up
+```
+
+Opciones: `up --rebuild` reconstruye las imágenes, `up --reset` deja los Rollouts otra vez en v1 para repetir la demostración, `status` muestra el estado y `down` cierra las interfaces (`down --stop` también apaga Minikube).
+
 ## Cómo cumple cada condición
 
 1. **Se usa `Rollout` en lugar de `Deployment`**: `kind: Rollout` (`argoproj.io/v1alpha1`).
