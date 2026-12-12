@@ -12,6 +12,8 @@
     "node:cc": "LOT_ID=CC node src/node/server.js",
     "node:hm": "LOT_ID=HM node src/node/server.js",
     "reset": "rm -rf data/*.json",
-    "test": "node scripts/test-e2e.js"
+    "test": "node scripts/test-e2e.js",
+    "backup": "node src/backup/run.js",
+    "restore": "node src/backup/run.js restore"
   }
 }

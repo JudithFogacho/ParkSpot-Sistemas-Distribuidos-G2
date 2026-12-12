@@ -1,0 +1,71 @@
+# Respaldos programados de los nodos de estacionamiento (RPO ante la pérdida de un volumen: 15 min).
+# Cada 15 min un Job pide a cada nodo su estado completo (petición firmada) y lo guarda en el
+# volumen parkspot-backups, conservando los últimos 96 respaldos (24 h) por nodo.
+# Kubernetes garantiza que se ejecute una sola vez por periodo (concurrencyPolicy: Forbid).
+# Restaurar un nodo:  ver k8s/README.md → "Respaldos y restauración".
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: parkspot-backups
+  namespace: parkspot
+  labels: { app: parkspot, component: backup }
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 200Mi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: parkspot-backup
+  namespace: parkspot
+  labels: { app: parkspot, component: backup }
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels: { app: parkspot, component: backup, parkspot/role: backup }
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: backup
+              image: parkspot:1.0.0
+              imagePullPolicy: IfNotPresent
+              command: ["node", "src/backup/run.js"]
+              env:
+                - { name: BACKUP_DIR, value: /backups }
+                - { name: BACKUP_RETAIN, value: "96" }
+                - { name: NODE_URLS, value: "UC=http://parkspot-node-uc:4001,CC=http://parkspot-node-cc:4002,HM=http://parkspot-node-hm:4003" }
+                - name: NODE_KEYS_SECRET
+                  valueFrom:
+                    secretKeyRef: { name: parkspot-secrets, key: node-keys-secret, optional: true }
+              resources:
+                requests: { cpu: 20m, memory: 32Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: backups, mountPath: /backups }
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: parkspot-backups

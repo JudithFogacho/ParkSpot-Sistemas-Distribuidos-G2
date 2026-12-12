@@ -188,7 +188,18 @@ puede deshacer un auto estacionado, así que el sistema se adapta.
 Cada nodo guarda su estado en `data/<ID>.json` con **escritura atómica** (archivo temporal + renombrado). Si el proceso
 se detiene, al reiniciar recupera espacios, reservas y claves de idempotencia.
 
-### 3.13 Otras reglas
+### 3.13 Respaldos programados (RPO 15 min)
+El estado de cada nodo vive en su volumen (PVC). Si se pierde el volumen, se pierde el estado: por eso hay respaldos.
+- `npm run backup` (y en Kubernetes el CronJob `parkspot-backup`, cada 15 min) pide a cada nodo su estado completo por
+  `/admin/backup` (petición **firmada** con la clave del nodo) y lo guarda en `backups/<ID>/<fecha>.json`, conservando
+  los últimos 96 (24 h). Un nodo caído no impide respaldar los demás.
+- `npm run restore -- UC backups/UC/<archivo>.json` (o `scripts/restore-k8s.sh UC` en Kubernetes) restaura un nodo.
+  El nodo adopta una **nueva encarnación** (`epoch`), así los gateways aceptan el estado aunque su versión sea menor que
+  la que ya conocían.
+- Lo que se pierde como máximo son los cambios de los últimos 15 min (RPO). Las reservas de ese intervalo no existen
+  tras restaurar.
+
+### 3.14 Otras reglas
 - Las reservas expiran 15 min después de la hora de llegada si nadie las usa (el espacio se libera).
 - El usuario puede **cancelar** una reserva activa desde la pantalla de confirmación o desde “Mis reservas” en el
   inicio (con confirmación en dos pasos). La cancelación también la decide el nodo dueño: libera el espacio al instante

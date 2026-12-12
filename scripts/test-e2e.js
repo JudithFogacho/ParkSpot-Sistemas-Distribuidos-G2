@@ -223,6 +223,21 @@ try {
     const r = await fetchJson(`http://localhost:${GW}/api/admin/nodes`);
     assert.equal(r.status, 401);
   });
+  await step('respaldo y restauración: se vuelve al estado respaldado con una nueva encarnación', async () => {
+    const backupDir = path.join(dataDir, 'backups');
+    const env = { ...process.env, NODE_KEYS_SECRET: SECRET, BACKUP_DIR: backupDir, NODE_URLS: lots.map((l, i) => `${l.id}=http://localhost:${nodePort(i)}`).join(',') };
+    const run = (...args) => new Promise((resolve) => spawn(process.execPath, ['src/backup/run.js', ...args], { env, stdio: 'ignore' }).on('exit', resolve));
+    assert.equal(await run(), 0);
+    const files = fs.readdirSync(path.join(backupDir, 'CC'));
+    assert.equal(files.length, 1);
+    const r = await reserve('CC', await freeSpace('CC'));
+    assert.equal(r.status, 201);
+    assert.equal(await run('restore', 'CC', path.join(backupDir, 'CC', files[0])), 0);
+    await sleep(1500);
+    assert.equal((await api(`/api/lots/CC/reservations/${r.data.code}`)).status, 404, 'la reserva posterior al respaldo no existe');
+    // El gateway acepta el estado restaurado (versión menor) porque llega con una nueva encarnación.
+    assert.equal((await api('/api/lots/CC')).data.status, 'online');
+  });
   await step('coordinación: sin Kubernetes la única réplica es la líder y calcula los SLO', async () => {
     const c = (await api('/api/cluster')).data;
     assert.equal(c.mode, 'local');

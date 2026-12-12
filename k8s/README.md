@@ -22,6 +22,7 @@ Opciones: `up --rebuild` reconstruye las imágenes, `up --reset` deja los Rollou
 | `hpa.yml` | HPA `autoscaling/v2`: mín. 2, máx. 5 réplicas, objetivo 50 % de CPU sobre el Deployment `parkspot-gateway`. |
 | `nodes.yml` | Los tres nodos de estacionamiento (UC, CC, HM): Deployment + Service ClusterIP + PVC cada uno. |
 | `namespace.yml` | Namespace `parkspot`. |
+| `backup.yml` | CronJob `parkspot-backup` (cada 15 min, `concurrencyPolicy: Forbid`) + PVC `parkspot-backups`: respalda el estado de los 3 nodos y conserva 96 copias. Restaurar: `scripts/restore-k8s.sh UC` (el más reciente) o `scripts/restore-k8s.sh UC <archivo>.json`. Respaldo manual: `kubectl -n parkspot create job respaldo-ya --from=cronjob/parkspot-backup`. |
 | `rbac.yml` | ServiceAccount `parkspot-gateway` + Role/RoleBinding con permisos **solo** sobre `leases` (get, create, update): las réplicas del gateway eligen una líder con el Lease `parkspot-gateway-leader`. |
 | `seguridad/networkpolicy.yml` | **Opcional, no lo sincroniza Argo CD.** Denegación por defecto; solo el gateway recibe tráfico externo y solo el gateway habla con los nodos. Requiere un CNI con NetworkPolicy fiable (`minikube start --cni=calico`). |
 
