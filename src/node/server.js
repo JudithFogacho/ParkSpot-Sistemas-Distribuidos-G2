@@ -44,6 +44,11 @@ const GRACE_MIN = Number(process.env.GRACE_MIN || 15); // tolerancia tras la hor
 // Máximo de reservas activas simultáneas de un mismo usuario en este estacionamiento
 // (evita que una persona o un bot acapare espacios).
 const MAX_ACTIVE_PER_USER = Number(process.env.MAX_ACTIVE_PER_USER || 2);
+// Espacios de contingencia: no se reservan directamente; se usan para reubicar a quien
+// encuentra su espacio reservado ocupado por otro vehículo.
+const CONTINGENCY_SPACES = process.env.CONTINGENCY_SPACES === undefined ? 2 : Number(process.env.CONTINGENCY_SPACES);
+// Probabilidad, en cada lectura de sensores, de que un conductor sin reserva ocupe un espacio reservado.
+const INTRUDER_RATE = process.env.INTRUDER_RATE === undefined ? 0.01 : Number(process.env.INTRUDER_RATE);
 const IDEMPOTENCY_TTL_MS = Number(process.env.IDEMPOTENCY_TTL_MS || 24 * 3600_000);
 const DATA_FILE = path.join(paths.data, `${LOT_ID}.json`);
 // Clave de este nodo para firmar heartbeats y verificar las peticiones del gateway.
@@ -97,7 +102,12 @@ function loadState() {
 }
 
 const state = loadState();
+state.reassignments ||= [];
 const spaceById = (id) => state.spaces.find((s) => s.id === id);
+// Los últimos espacios del último pasillo son los de contingencia (p. ej. E07 y E08).
+const contingencyIds = new Set(CONTINGENCY_SPACES > 0 ? state.spaces.slice(-CONTINGENCY_SPACES).map((s) => s.id) : []);
+/** Estado visible de un espacio: un espacio de contingencia libre se muestra como "contingencia". */
+const visibleStatus = (s) => (s.status === 'libre' && contingencyIds.has(s.id) ? 'contingencia' : s.status);
 
 let saveTimer = null;
 /** Toda mutación pasa por aquí: incrementa la versión (reloj lógico) y persiste. */
@@ -111,7 +121,7 @@ function commit(reason) {
 }
 
 function snapshot() {
-  const free = state.spaces.filter((s) => s.status === 'libre').length;
+  const free = state.spaces.filter((s) => visibleStatus(s) === 'libre').length;
   return {
     lotId: LOT_ID,
     epoch: state.epoch,
@@ -119,7 +129,9 @@ function snapshot() {
     generatedAt: Date.now(),
     total: state.spaces.length,
     free,
-    spaces: state.spaces.map(({ id, aisle, status }) => ({ id, aisle, status })),
+    spaces: state.spaces.map((s) => ({ id: s.id, aisle: s.aisle, status: visibleStatus(s) })),
+    // Reubicaciones recientes: el gateway las avisa en tiempo real a los usuarios afectados.
+    reassignments: state.reassignments.slice(-10),
   };
 }
 
@@ -137,7 +149,57 @@ function sensorTick() {
       commit(`sensor ${s.id} → ${next}`);
     }
   }
+  // Un conductor que no conoce el sistema estaciona en un espacio reservado.
+  if (Math.random() < INTRUDER_RATE) {
+    const reserved = state.spaces.filter((s) => s.status === 'reservado');
+    if (reserved.length) handleIntruder(reserved[Math.floor(Math.random() * reserved.length)]);
+  }
   setTimeout(sensorTick, rand(SENSOR_MIN_MS, SENSOR_MAX_MS));
+}
+
+// ── Conflicto entre la reserva y el mundo físico ─────────────────────────────
+// El sensor detecta un vehículo en un espacio reservado sin check-in. Regla: el mundo
+// físico prevalece (no se puede "deshacer" un auto estacionado). El espacio pasa a
+// ocupado y la reserva se reubica: primero en un espacio de contingencia y, si no hay,
+// en el libre más cercano. Si no queda ninguno, la reserva queda en "conflicto".
+function nearestFree(from) {
+  const free = state.spaces.filter((s) => s.status === 'libre' && s.id !== from.id);
+  const contingency = free.find((s) => contingencyIds.has(s.id));
+  if (contingency) return contingency;
+  const ai = (s) => lot.aisles.indexOf(s.aisle);
+  const num = (s) => Number(s.id.slice(s.aisle.length));
+  free.sort((a, b) => (Math.abs(ai(a) - ai(from)) - Math.abs(ai(b) - ai(from))) || (Math.abs(num(a) - num(from)) - Math.abs(num(b) - num(from))));
+  return free[0] || null;
+}
+
+function handleIntruder(space) {
+  const now = Date.now();
+  const code = space.reservationCode;
+  const r = code && state.reservations[code];
+  space.status = 'ocupado';
+  space.reservationCode = null;
+  space.updatedAt = now;
+  if (!r || r.status !== 'activa') {
+    commit(`sensor ${space.id} → ocupado`);
+    return { spaceId: space.id };
+  }
+  const target = nearestFree(space);
+  const from = r.spaceId;
+  if (target) {
+    target.status = 'reservado';
+    target.reservationCode = code;
+    target.updatedAt = now;
+    r.spaceId = target.id;
+    r.reassignedFrom = from;
+    r.reassignedAt = now;
+  } else {
+    r.status = 'conflicto';
+  }
+  const notice = { code, from, to: target?.id ?? null, status: r.status, at: now };
+  state.reassignments.push(notice);
+  if (state.reassignments.length > 20) state.reassignments.shift();
+  commit(`vehículo sin reserva en ${from}: reserva ${code} ${target ? `reubicada en ${target.id}` : 'sin espacio disponible (conflicto)'}`);
+  return notice;
 }
 
 // Expiración de reservas: si pasa la hora de llegada + tolerancia, se libera.
@@ -255,6 +317,9 @@ function createReservation({ spaceId, arrivalTime, userId, idempotencyKey }) {
   }
   const s = spaceById(spaceId);
   if (!s) return { status: 404, body: { error: 'SPACE_NOT_FOUND', message: `El espacio ${spaceId} no existe.` } };
+  if (contingencyIds.has(spaceId)) {
+    return { status: 409, body: { error: 'CONTINGENCY', message: `El espacio ${spaceId} está reservado para reubicar a conductores cuyo espacio fue ocupado.`, currentStatus: 'contingencia' } };
+  }
 
   const arrival = Number(arrivalTime) || Date.now();
   const now = Date.now();
@@ -289,6 +354,24 @@ function createReservation({ spaceId, arrivalTime, userId, idempotencyKey }) {
   s.updatedAt = now;
   commit(`reserva ${code} creada (${spaceId})`);
   return { status: 201, body: reservation };
+}
+
+/** Check-in: el conductor llegó y ocupa su espacio. Idempotente. */
+function checkIn(code) {
+  const r = state.reservations[code];
+  if (!r) return { status: 404, body: { error: 'NOT_FOUND', message: 'Reserva no encontrada.' } };
+  if (r.status === 'completada') return { status: 200, body: { ...r, alreadyCheckedIn: true } };
+  if (r.status !== 'activa') return { status: 409, body: { error: 'NOT_ACTIVE', message: `La reserva está ${r.status}.` } };
+  const s = spaceById(r.spaceId);
+  if (s && s.reservationCode === code) {
+    s.status = 'ocupado';
+    s.reservationCode = null;
+    s.updatedAt = Date.now();
+  }
+  r.status = 'completada';
+  r.checkedInAt = Date.now();
+  commit(`check-in de ${code} en ${r.spaceId}`);
+  return { status: 200, body: r };
 }
 
 function cancelReservation(code) {
@@ -344,6 +427,13 @@ const server = http.createServer(async (req, res) => {
         if (mode !== 'offline') pushSnapshot(); // reconciliación inmediata al reconectar
         return sendJson(res, 200, { lotId: LOT_ID, mode });
       }
+      // Simulación: un vehículo sin reserva ocupa un espacio reservado.
+      if (req.method === 'POST' && p === '/admin/intruder') {
+        const { spaceId } = await readBody(req);
+        const candidates = state.spaces.filter((s) => s.status === 'reservado' && (!spaceId || s.id === spaceId));
+        if (!candidates.length) return sendJson(res, 409, { error: 'NO_RESERVED_SPACE', message: 'No hay espacios reservados para la simulación.' });
+        return sendJson(res, 200, handleIntruder(candidates[Math.floor(Math.random() * candidates.length)]));
+      }
       return sendJson(res, 404, { error: 'Not found' });
     }
 
@@ -370,6 +460,11 @@ const server = http.createServer(async (req, res) => {
         log(`(simulación) respuesta de ${result.body.code} perdida en la red`);
         return req.socket.destroy();
       }
+      return sendJson(res, result.status, result.body);
+    }
+    const ci = p.match(/^\/reservations\/([\w-]+)\/checkin$/);
+    if (ci && req.method === 'POST') {
+      const result = checkIn(ci[1]);
       return sendJson(res, result.status, result.body);
     }
     let m = p.match(/^\/reservations\/([\w-]+)$/);

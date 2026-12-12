@@ -128,6 +128,19 @@ function connect() {
     if (store.view === 'results') renderResults();
     if (store.view === 'lot') updateLotStatus();
   });
+  // Un vehículo sin reserva ocupó un espacio reservado: si es una reserva de este usuario, se avisa.
+  es.addEventListener('reassigned', (e) => {
+    const n = JSON.parse(e.data);
+    const r = myReservations().find((x) => x.code === n.code);
+    if (!r) return;
+    const updated = { ...r, spaceId: n.to || r.spaceId, status: n.status, reassignedFrom: n.from };
+    saveReservation(updated);
+    toast(n.to
+      ? `Tu espacio <b>${esc(n.from)}</b> fue ocupado por otro vehículo. Te reubicamos en el espacio <b>${esc(n.to)}</b>.`
+      : `Tu espacio <b>${esc(n.from)}</b> fue ocupado y no quedan espacios libres. Lo sentimos.`, n.to ? 'ok' : 'error');
+    if (store.view === 'confirm') renderConfirm(n.code);
+    if (store.view === 'home') renderMyReservations();
+  });
   es.addEventListener('lot', (e) => {
     const d = JSON.parse(e.data);
     if (store.view === 'lot' && store.detail?.id === d.id && d.version >= (store.detail.version ?? 0)) {
@@ -363,7 +376,7 @@ function renderPicker() {
       <div class="free-pill"><b id="free-n">${freeCount()}</b> libres</div>
     </div>
     <div class="legend-row">
-      <span><i class="sq free"></i>Disponible</span><span><i class="sq sel"></i>Seleccionado</span><span><i class="sq occ"></i>Ocupado</span>
+      <span><i class="sq free"></i>Disponible</span><span><i class="sq sel"></i>Seleccionado</span><span><i class="sq occ"></i>Ocupado</span><span><i class="sq cont"></i>Contingencia</span>
     </div>
     ${byAisle.map(([a, spaces]) => `
       <div class="aisle-label">PASILLO ${esc(a)}</div>
@@ -373,8 +386,8 @@ function renderPicker() {
 
 function spaceTile(s) {
   const sel = store.selected === s.id;
-  const label = s.status === 'libre' ? 'Libre' : s.status === 'reservado' ? 'Reservado' : 'Ocupado';
-  return `<button class="space ${sel ? 'selected' : ''}" data-id="${esc(s.id)}" id="sp-${esc(s.id)}" ${s.status !== 'libre' ? 'disabled' : ''}>
+  const label = { libre: 'Libre', reservado: 'Reservado', contingencia: 'Contingencia' }[s.status] || 'Ocupado';
+  return `<button class="space ${sel ? 'selected' : ''} ${s.status === 'contingencia' ? 'contingency' : ''}" data-id="${esc(s.id)}" id="sp-${esc(s.id)}" ${s.status !== 'libre' ? 'disabled' : ''}>
     ${icon('car')}<b>${esc(s.id)}</b><small>${label}</small></button>`;
 }
 
@@ -476,12 +489,15 @@ async function submitReservation() {
     const data = await r.json().catch(() => ({}));
     if (r.status === 201 || r.status === 200) {
       saveReservation({ ...data, lotName: d.name, access: d.access, distanceM: d.distanceM, color: d.color });
+      // El espacio ya es nuestro: sin esto, el aviso en tiempo real de "reservado" llegaba antes de
+      // cambiar de pantalla y mostraba "El espacio acaba de ser ocupado".
+      store.selected = null;
       store.pending = null;
       store.uncertain = false;
       location.hash = `#/reserva/${encodeURIComponent(data.code)}`;
       return;
     }
-    if (r.status === 409 && data.error === 'USER_LIMIT') {
+    if (r.status === 409 && (data.error === 'USER_LIMIT' || data.error === 'CONTINGENCY')) {
       toast(esc(data.message), 'error');
       store.pending = null;
       store.uncertain = false;
@@ -516,7 +532,13 @@ async function renderConfirm(code) {
       return;
     }
     const active = r.status === 'activa';
-    const title = active ? `Tu espacio ${esc(r.spaceId)} te espera` : `Reserva ${r.status}`;
+    const done = r.status === 'completada';
+    const title = active ? `Tu espacio ${esc(r.spaceId)} te espera`
+      : done ? `Llegada registrada en el espacio ${esc(r.spaceId)}`
+        : r.status === 'conflicto' ? 'Tu espacio fue ocupado' : `Reserva ${esc(r.status)}`;
+    const notice = r.reassignedFrom && active
+      ? `<div class="notice">Un vehículo sin reserva ocupó el espacio <b>${esc(r.reassignedFrom)}</b>. Te reubicamos en el <b>${esc(r.spaceId)}</b>.</div>`
+      : r.status === 'conflicto' ? '<div class="notice">Un vehículo sin reserva ocupó tu espacio y no quedaban espacios libres. Acércate al personal del estacionamiento.</div>' : '';
     $app.innerHTML = `
     <div class="container page">
       <div class="lot-head">
@@ -528,17 +550,33 @@ async function renderConfirm(code) {
         </div>
       </div>
       <div class="card confirm">
-        <div class="ok ${active ? '' : 'cancel'}">${icon(active ? 'shield' : 'x')}</div>
-        <div class="eyebrow">${active ? 'Reserva confirmada' : 'Reserva no vigente'}</div>
+        <div class="ok ${active || done ? '' : 'cancel'}">${icon(active || done ? 'shield' : 'x')}</div>
+        <div class="eyebrow">${active ? 'Reserva confirmada' : done ? 'Reserva utilizada' : 'Reserva no vigente'}</div>
         <h1>${title}</h1>
         <p class="when">${fmtWeekday(r.arrivalTime)} · ${fmtTime(r.arrivalTime)}</p>
+        ${notice}
         <div class="code-box"><small>CÓDIGO DE RESERVA</small><div>${esc(r.code)}</div></div>
         <div class="actions">
           <a class="btn btn-primary" href="#/">Volver al inicio ${icon('chevR')}</a>
+          ${active ? `<button class="btn btn-outline" data-checkin>${icon('car')} Ya llegué: registrar llegada</button>` : ''}
           ${active ? `<div class="cancel-slot"><button class="btn btn-danger-outline" data-cancel>${icon('x')} Cancelar reserva</button></div>` : ''}
         </div>
       </div>
     </div>`;
+    $app.querySelector('[data-checkin]')?.addEventListener('click', async (ev) => {
+      ev.currentTarget.disabled = true;
+      ev.currentTarget.innerHTML = '<span class="spinner"></span> Registrando…';
+      try {
+        const res = await fetch(`/api/lots/${r.lotId}/reservations/${encodeURIComponent(r.code)}/checkin`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          r = { ...r, status: data.status, spaceId: data.spaceId };
+          saveReservation(r);
+          toast(`Llegada registrada. ¡Bienvenido! Tu espacio es el <b>${esc(r.spaceId)}</b>.`, 'ok');
+        } else toast(esc(data.message || 'No se pudo registrar la llegada.'), 'error');
+      } catch { toast('Sin conexión con el sistema. Intenta de nuevo.', 'error'); }
+      draw();
+    });
     if (active) {
       bindCancel($app.querySelector('.confirm'), r, (updated) => {
         if (updated) r = updated;
@@ -554,7 +592,11 @@ async function renderConfirm(code) {
       const res = await fetch(`/api/lots/${r.lotId}/reservations/${encodeURIComponent(code)}`);
       if (res.ok) {
         const data = await res.json();
-        if (data.status !== r.status && store.view === 'confirm') { r = { ...r, status: data.status }; saveReservation(r); draw(); }
+        if ((data.status !== r.status || data.spaceId !== r.spaceId) && store.view === 'confirm') {
+          r = { ...r, status: data.status, spaceId: data.spaceId, reassignedFrom: data.reassignedFrom };
+          saveReservation(r);
+          draw();
+        }
       }
     } catch { /* se muestra la copia local */ }
   }

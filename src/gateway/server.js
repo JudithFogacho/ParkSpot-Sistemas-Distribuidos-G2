@@ -70,6 +70,7 @@ function nodeFetch(lotId, pathName, { method = 'GET', body, timeoutMs } = {}) {
 // Caché: lotId -> { snapshot, lastSeen, url }
 const cache = Object.fromEntries(lots.map((l) => [l.id, { snapshot: null, lastSeen: 0, url: nodeUrls[l.id] }]));
 const lastStatus = {};
+const seenReassignments = new Set(); // reubicaciones ya avisadas (código@hora)
 
 // ── Control de carga ─────────────────────────────────────────────────────────
 // Token bucket por IP: cada cliente tiene un cubo de RATE_LIMIT_BURST fichas que se
@@ -181,6 +182,17 @@ function acceptSnapshot(lotId, snap, url) {
   if (url && !pinnedUrls.has(lotId) && url !== c.url) {
     logEvent('info', lotId, `Dirección del nodo registrada: ${url}`);
     c.url = url;
+  }
+  // Avisos de reubicación (un vehículo sin reserva ocupó un espacio reservado).
+  for (const n of snap.reassignments || []) {
+    const key = `${lotId}:${n.code}@${n.at}`;
+    if (seenReassignments.has(key)) continue;
+    seenReassignments.add(key);
+    if (Date.now() - n.at > 60_000) continue; // aviso antiguo (p. ej. réplica recién iniciada): no se repite
+    logEvent('warn', lotId, n.to
+      ? `Vehículo sin reserva en ${n.from}: la reserva ${n.code} se reubicó en ${n.to}`
+      : `Vehículo sin reserva en ${n.from}: la reserva ${n.code} quedó sin espacio (conflicto)`);
+    broadcast('reassigned', { lotId, ...n });
   }
   if (wasStatus === 'offline' && prev) {
     logEvent('ok', lotId, `Reconexión: reconciliado v${prev.version} → v${snap.version} (${snap.version - prev.version} cambios ocurridos sin conexión)`);
@@ -453,6 +465,22 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // Check-in: el conductor registra su llegada (en la vida real, un QR en la entrada).
+    m = p.match(/^\/api\/lots\/(\w+)\/reservations\/([\w-]+)\/checkin$/);
+    if (m && req.method === 'POST') {
+      const id = m[1].toUpperCase();
+      if (!cache[id]) return sendJson(res, 404, { error: 'NOT_FOUND' });
+      if (statusOf(id) === 'offline') return sendJson(res, 503, { error: 'LOT_UNAVAILABLE', message: 'El estacionamiento no está conectado. Intenta más tarde.' });
+      try {
+        const r = await forwardWithRetry(id, `/reservations/${m[2]}/checkin`, { method: 'POST' }, `Check-in ${m[2]}`);
+        if (r.ok && !r.data?.alreadyCheckedIn) logEvent('ok', id, `Check-in de la reserva ${m[2]} (espacio ${r.data.spaceId})`);
+        return sendJson(res, r.status, r.data);
+      } catch (err) {
+        if (err.code === 'CIRCUIT_OPEN' && !err.attempted) return sendCircuitOpen(res, id);
+        return sendJson(res, 504, { error: 'UNCERTAIN', message: 'No pudimos contactar al estacionamiento. Intenta de nuevo.' });
+      }
+    }
+
     m = p.match(/^\/api\/lots\/(\w+)\/reservations\/([\w-]+)$/);
     if (m && (req.method === 'DELETE' || req.method === 'GET')) {
       const id = m[1].toUpperCase();
@@ -499,6 +527,20 @@ const server = http.createServer(async (req, res) => {
       try {
         const r = await nodeFetch(id, '/admin/network', { method: 'POST', body: { mode }, timeoutMs: 1500 });
         logEvent('info', id, `Simulación: red del nodo cambiada a "${mode}"`);
+        return sendJson(res, r.status, r.data);
+      } catch {
+        return sendJson(res, 502, { error: 'El proceso del nodo no responde (¿está detenido?)' });
+      }
+    }
+
+    m = p.match(/^\/api\/admin\/nodes\/(\w+)\/intruder$/);
+    if (m && req.method === 'POST') {
+      const id = m[1].toUpperCase();
+      if (!cache[id]) return sendJson(res, 404, { error: 'NOT_FOUND' });
+      const body = await readBody();
+      try {
+        const r = await nodeFetch(id, '/admin/intruder', { method: 'POST', body, timeoutMs: 1500 });
+        if (r.ok) logEvent('info', id, `Simulación: un vehículo sin reserva ocupa el espacio ${r.data.from || r.data.spaceId}`);
         return sendJson(res, r.status, r.data);
       } catch {
         return sendJson(res, 502, { error: 'El proceso del nodo no responde (¿está detenido?)' });

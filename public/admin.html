@@ -100,11 +100,25 @@ function draw() {
       </div>
       <div class="seg">${MODES.map(([m, label]) => `<button data-id="${n.id}" data-mode="${m}" class="${n.mode === m ? 'on' : ''}" ${n.processUp ? '' : 'disabled'}><i class="dot ${m}"></i>${label}</button>`).join('')}</div>
       <button class="btn btn-outline" data-demo="${n.id}">Simular 2 usuarios reservando el mismo espacio</button>
+      <button class="btn btn-outline" data-intruder="${n.id}">Simular un vehículo sin reserva en un espacio reservado</button>
       ${demo[n.id] ? `<div class="demo-out">${demo[n.id]}</div>` : ''}
     </div>`).join('');
   document.querySelectorAll('.seg button').forEach((b) => b.onclick = async () => {
     await adminFetch(`/api/admin/nodes/${b.dataset.id}/network`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: b.dataset.mode }) });
     load();
+  });
+  document.querySelectorAll('[data-intruder]').forEach((b) => b.onclick = async () => {
+    const id = b.dataset.intruder;
+    try {
+      const r = await adminFetch(`/api/admin/nodes/${id}/intruder`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const d = await r.json();
+      demo[id] = r.ok
+        ? (d.to ? `🚗 Vehículo sin reserva en <b>${esc(d.from)}</b> → la reserva <b>${esc(d.code)}</b> se reubicó en <b>${esc(d.to)}</b>.`
+          : d.code ? `🚗 Vehículo sin reserva en <b>${esc(d.from)}</b> → sin espacios libres: reserva <b>${esc(d.code)}</b> en conflicto.`
+            : `🚗 Vehículo en ${esc(d.spaceId)}.`)
+        : esc(d.message || d.error);
+    } catch (e) { demo[id] = 'Error: ' + esc(e.message); }
+    draw();
   });
   document.querySelectorAll('[data-demo]').forEach((b) => b.onclick = async () => {
     const id = b.dataset.demo;
