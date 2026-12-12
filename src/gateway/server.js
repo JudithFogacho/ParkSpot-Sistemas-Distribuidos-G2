@@ -5,7 +5,8 @@
 //      online (< ONLINE_MS) · intermittent (< STALE_MS) · offline (sin datos recientes)
 //  - LECTURAS: se sirven desde la caché (disponibilidad alta), indicando su frescura.
 //  - ESCRITURAS (reservas): se reenvían SIEMPRE al nodo dueño, que decide (consistencia).
-//    Con timeout, reintentos y clave de idempotencia; fail-fast si el nodo está caído.
+//    Con timeout, reintentos con backoff exponencial + jitter, clave de idempotencia
+//    y un circuit breaker por nodo (cerrado → abierto → semiabierto).
 //  - Envía actualizaciones en tiempo real al navegador mediante Server-Sent Events.
 //  - Sirve el frontend estático (public/).
 // ─────────────────────────────────────────────────────────────────────────────
@@ -21,6 +22,11 @@ const ONLINE_MS = Number(process.env.ONLINE_MS || 6000);
 const STALE_MS = Number(process.env.STALE_MS || 15000);
 const FORWARD_TIMEOUT_MS = Number(process.env.FORWARD_TIMEOUT_MS || 2500);
 const MAX_RETRIES = Number(process.env.MAX_RETRIES || 3);
+const BACKOFF_BASE_MS = Number(process.env.BACKOFF_BASE_MS || 250);
+const BACKOFF_CAP_MS = Number(process.env.BACKOFF_CAP_MS || 2000);
+// Circuit breaker: se abre tras BREAKER_FAILS fallos seguidos y prueba de nuevo tras BREAKER_OPEN_MS.
+const BREAKER_FAILS = Number(process.env.BREAKER_FAILS || 5);
+const BREAKER_OPEN_MS = Number(process.env.BREAKER_OPEN_MS || 10000);
 const GATEWAY_ID = process.env.GATEWAY_ID || 'gw-1';
 // Versión de la imagen (se fija al construirla: --build-arg APP_VERSION=2.0.0).
 const APP_VERSION = process.env.APP_VERSION || '1.0.0';
@@ -134,28 +140,97 @@ setInterval(() => {
   if (changed) broadcast('lots', allSummaries());
 }, 1000);
 
+// ── Circuit breaker por nodo ─────────────────────────────────────────────────
+// closed    → las peticiones pasan; se cuentan los fallos consecutivos.
+// open      → tras BREAKER_FAILS fallos seguidos: se rechaza de inmediato (503) sin
+//             tocar la red, para no saturar a un nodo que ya está en problemas.
+// half-open → pasado BREAKER_OPEN_MS se deja pasar UNA petición de prueba:
+//             si funciona, se cierra; si falla, vuelve a abrirse.
+const breakers = Object.fromEntries(lots.map((l) => [l.id, { state: 'closed', fails: 0, openedAt: 0, probing: false }]));
+
+function breakerAllows(lotId) {
+  const b = breakers[lotId];
+  if (b.state === 'closed') return true;
+  if (b.state === 'open') {
+    if (Date.now() - b.openedAt < BREAKER_OPEN_MS) return false;
+    b.state = 'half-open';
+    b.probing = false;
+    logEvent('info', lotId, 'Circuit breaker semiabierto: se enviará una petición de prueba');
+  }
+  if (b.probing) return false; // ya hay una prueba en curso
+  b.probing = true;
+  return true;
+}
+
+function breakerSuccess(lotId) {
+  const b = breakers[lotId];
+  if (b.state !== 'closed') logEvent('ok', lotId, 'Circuit breaker cerrado: el nodo vuelve a responder');
+  Object.assign(b, { state: 'closed', fails: 0, probing: false });
+}
+
+function breakerFailure(lotId) {
+  const b = breakers[lotId];
+  b.fails += 1;
+  b.probing = false;
+  if (b.state === 'half-open' || (b.state === 'closed' && b.fails >= BREAKER_FAILS)) {
+    b.state = 'open';
+    b.openedAt = Date.now();
+    logEvent('error', lotId, `Circuit breaker abierto tras ${b.fails} fallos seguidos: se rechazan peticiones durante ${BREAKER_OPEN_MS / 1000} s`);
+  }
+}
+
+const breakerRetryAfter = (lotId) => Math.max(1, Math.ceil((BREAKER_OPEN_MS - (Date.now() - breakers[lotId].openedAt)) / 1000));
+
+class CircuitOpenError extends Error {
+  constructor(lotId) {
+    super('Circuit breaker abierto');
+    this.code = 'CIRCUIT_OPEN';
+    this.retryAfter = breakerRetryAfter(lotId);
+  }
+}
+
+/** Backoff exponencial con "full jitter": espera aleatoria en [0, min(tope, base·2^(n-1))]. */
+const backoffDelay = (attempt) => Math.random() * Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (attempt - 1));
+
 // ── Reenvío con reintentos e idempotencia ────────────────────────────────────
 async function forwardWithRetry(lotId, pathName, options, label) {
   let lastErr;
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    // attempted = true: algún intento anterior pudo llegar al nodo (resultado incierto).
+    if (!breakerAllows(lotId)) throw Object.assign(new CircuitOpenError(lotId), { attempted: attempt > 1 });
     try {
       const r = await fetchJson(`${cache[lotId].url}${pathName}`, { ...options, timeoutMs: FORWARD_TIMEOUT_MS });
+      // Un 5xx del nodo también cuenta como fallo; 2xx/4xx significan que el nodo está sano.
+      if (r.status >= 500) throw Object.assign(new Error(`HTTP ${r.status}`), { code: 'SERVER_ERROR' });
+      breakerSuccess(lotId);
       if (attempt > 1) logEvent('ok', lotId, `${label}: éxito en el intento ${attempt}`);
       return r;
     } catch (err) {
       lastErr = err;
+      breakerFailure(lotId);
       logEvent('warn', lotId, `${label}: intento ${attempt}/${MAX_RETRIES} falló (${err.message})`);
-      if (attempt < MAX_RETRIES) await sleep(250 * 2 ** (attempt - 1)); // backoff exponencial
+      if (attempt < MAX_RETRIES) await sleep(backoffDelay(attempt));
     }
   }
   throw lastErr;
+}
+
+/** Respuesta común cuando el circuito está abierto. */
+function sendCircuitOpen(res, lotId) {
+  const retryAfter = breakerRetryAfter(lotId);
+  res.setHeader('Retry-After', String(retryAfter));
+  return sendJson(res, 503, {
+    error: 'CIRCUIT_OPEN',
+    retryAfterS: retryAfter,
+    message: `El estacionamiento no responde. Volveremos a intentarlo en ${retryAfter} s.`,
+  });
 }
 
 /** Lectura con "read-through": intenta datos frescos del nodo; si falla, usa caché. */
 async function getLotDetail(lotId) {
   const l = lots.find((x) => x.id === lotId);
   let source = 'cache';
-  if (statusOf(lotId) !== 'offline') {
+  if (statusOf(lotId) !== 'offline' && breakers[lotId].state === 'closed') {
     try {
       const r = await fetchJson(`${cache[lotId].url}/snapshot`, { timeoutMs: 1500 });
       if (r.ok) {
@@ -239,6 +314,10 @@ const server = http.createServer(async (req, res) => {
         logEvent('error', id, `Reserva de ${body.spaceId} rechazada: estacionamiento sin conexión`);
         return sendJson(res, 503, { error: 'LOT_UNAVAILABLE', message: 'El estacionamiento no está conectado. La reserva no está disponible por ahora.' });
       }
+      if (breakers[id].state === 'open' && Date.now() - breakers[id].openedAt < BREAKER_OPEN_MS) {
+        logEvent('warn', id, `Reserva de ${body.spaceId} rechazada al instante: circuit breaker abierto`);
+        return sendCircuitOpen(res, id);
+      }
       try {
         const r = await forwardWithRetry(id, '/reservations', { method: 'POST', body }, `Reserva ${body.spaceId}`);
         if (r.status === 201) logEvent('ok', id, `Reserva confirmada ${r.data.code} (espacio ${body.spaceId})`);
@@ -246,6 +325,8 @@ const server = http.createServer(async (req, res) => {
         else if (r.status === 409) logEvent('warn', id, `Conflicto: ${r.data.message}`);
         return sendJson(res, r.status, r.data);
       } catch (err) {
+        // Si el circuito se abrió antes del primer intento, la reserva nunca llegó al nodo.
+        if (err.code === 'CIRCUIT_OPEN' && !err.attempted) return sendCircuitOpen(res, id);
         logEvent('error', id, `Reserva de ${body.spaceId} sin confirmar tras ${MAX_RETRIES} intentos`);
         return sendJson(res, 504, {
           error: 'UNCERTAIN',
@@ -264,7 +345,8 @@ const server = http.createServer(async (req, res) => {
         const r = await forwardWithRetry(id, `/reservations/${m[2]}`, { method: req.method }, `${req.method === 'DELETE' ? 'Cancelación' : 'Consulta'} ${m[2]}`);
         if (req.method === 'DELETE' && r.ok) logEvent('ok', id, `Reserva ${m[2]} cancelada`);
         return sendJson(res, r.status, r.data);
-      } catch {
+      } catch (err) {
+        if (err.code === 'CIRCUIT_OPEN' && !err.attempted) return sendCircuitOpen(res, id);
         return sendJson(res, 504, { error: 'UNCERTAIN', message: 'No pudimos contactar al estacionamiento. Intenta de nuevo.' });
       }
     }
@@ -277,7 +359,8 @@ const server = http.createServer(async (req, res) => {
           const r = await fetchJson(`${nodeUrls[l.id]}/admin/state`, { timeoutMs: 800 });
           mode = r.data?.mode ?? null;
         } catch { /* proceso caído */ }
-        return { ...lotSummary(l), mode, processUp: mode !== null, url: cache[l.id].url };
+        const b = breakers[l.id];
+        return { ...lotSummary(l), mode, processUp: mode !== null, url: cache[l.id].url, breaker: { state: b.state, fails: b.fails } };
       }));
       return sendJson(res, 200, { gatewayId: GATEWAY_ID, nodes, events: events.slice(-80) });
     }
