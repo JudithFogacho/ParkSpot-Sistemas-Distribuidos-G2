@@ -75,13 +75,26 @@ Cada cambio en un nodo incrementa `version`. El gateway descarta un snapshot con
 reinicia la base de datos de un nodo.
 
 ### 3.5 Reintentos + idempotencia
-El gateway reenvía cada reserva con **timeout de 2,5 s y hasta 3 intentos con backoff exponencial**. Cada solicitud
+El gateway reenvía cada reserva con **timeout de 2,5 s y hasta 3 intentos con backoff exponencial y _full jitter_**
+(espera aleatoria entre 0 y `min(2 s, 250 ms · 2^(n-1))`): así, varias réplicas del gateway que reintentan a la vez
+contra un nodo recién recuperado no lo golpean en ráfagas sincronizadas. Cada solicitud
 lleva una **clave de idempotencia** generada por el cliente: si la respuesta se pierde en la red y se reintenta, el nodo
 devuelve la reserva ya creada en vez de crear otra. Si después de 3 intentos no hay respuesta, el usuario ve
 “No pudimos confirmar… reintenta” y el botón reutiliza la misma clave.
 
-### 3.6 Fail-fast (circuit breaker simple)
-Si un nodo está `offline`, el gateway rechaza inmediatamente las reservas sin esperar timeouts.
+### 3.6 Fail-fast y circuit breaker
+Si un nodo está `offline` (sin heartbeats), el gateway rechaza inmediatamente las reservas sin esperar timeouts.
+Además, cada nodo tiene un **circuit breaker de tres estados**:
+
+| Estado | Comportamiento |
+|---|---|
+| Cerrado | Las peticiones pasan; se cuentan los fallos seguidos (timeout, error de red o HTTP 5xx). |
+| Abierto | Tras `BREAKER_FAILS` (5) fallos seguidos se rechaza al instante con `503 CIRCUIT_OPEN` y `Retry-After`, sin tocar la red. |
+| Semiabierto | Pasados `BREAKER_OPEN_MS` (10 s) se deja pasar **una** petición de prueba: si funciona se cierra; si falla, se vuelve a abrir. |
+
+Cubre el caso en que el nodo sigue enviando heartbeats pero no responde a las peticiones del gateway (red asimétrica).
+Si el circuito se abre a mitad de los reintentos, la respuesta sigue siendo `504 UNCERTAIN` (la reserva pudo llegar),
+y el cliente reintenta con la misma clave de idempotencia. El estado de cada breaker se ve en el panel `/admin`.
 
 ### 3.7 Operación autónoma y reconciliación
 Mientras un nodo está desconectado, **sus sensores siguen funcionando** y su estado local sigue cambiando y
@@ -146,8 +159,8 @@ npm test
 ```
 
 Verifica: registro de nodos, reserva, idempotencia, conflicto (409), 20 reservas concurrentes → 1 ganadora,
-cancelación, nodo offline → 503 sin afectar a los demás, reconexión y reconciliación, y modo intermitente sin
-reservas duplicadas.
+cancelación, nodo offline → 503 sin afectar a los demás, reconexión y reconciliación, circuit breaker (apertura y
+cierre tras la petición de prueba) y modo intermitente sin reservas duplicadas.
 
 ### Reiniciar los datos
 
