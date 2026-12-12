@@ -17,6 +17,7 @@ const nodePort = (i) => 4900 + i;
 const start = (script, env) => procs.push(spawn(process.execPath, [script], { env: { ...process.env, DATA_DIR: dataDir, ...env }, stdio: 'ignore' }));
 start('src/gateway/server.js', {
   PORT: String(GW), ONLINE_MS: '3000', STALE_MS: '6000',
+  FORWARD_TIMEOUT_MS: '800', BREAKER_FAILS: '3', BREAKER_OPEN_MS: '2000',
   NODE_URLS: lots.map((l, i) => `${l.id}=http://localhost:${nodePort(i)}`).join(','),
 });
 lots.forEach((l, i) => start('src/node/server.js', {
@@ -93,6 +94,27 @@ try {
     const hm = (await api('/api/lots')).data.find((l) => l.id === 'HM');
     assert.equal(hm.status, 'online');
     assert.ok(hm.version >= before);
+  });
+  await step('circuit breaker: tras 3 fallos seguidos se abre y rechaza al instante (503 + Retry-After)', async () => {
+    await api('/api/admin/nodes/CC/network', { method: 'POST', body: { mode: 'offline' } });
+    const s = await freeSpace('CC');
+    const first = await reserve('CC', s); // 3 intentos con timeout → resultado incierto
+    assert.equal(first.status, 504);
+    const t0 = Date.now();
+    const second = await reserve('CC', s);
+    assert.equal(second.status, 503);
+    assert.equal(second.data.error, 'CIRCUIT_OPEN');
+    assert.ok(Date.now() - t0 < 500, 'con el circuito abierto no se espera ningún timeout');
+    const n = (await api('/api/admin/nodes')).data.nodes.find((x) => x.id === 'CC');
+    assert.equal(n.breaker.state, 'open');
+  });
+  await step('circuit breaker: semiabierto → una petición de prueba exitosa lo vuelve a cerrar', async () => {
+    await api('/api/admin/nodes/CC/network', { method: 'POST', body: { mode: 'online' } });
+    await sleep(2200);
+    const r = await reserve('CC', await freeSpace('CC'));
+    assert.equal(r.status, 201);
+    const n = (await api('/api/admin/nodes')).data.nodes.find((x) => x.id === 'CC');
+    assert.equal(n.breaker.state, 'closed');
   });
   await step('en modo intermitente, reintentos + idempotencia → nunca reservas duplicadas', async () => {
     await api('/api/admin/nodes/UC/network', { method: 'POST', body: { mode: 'intermittent' } });

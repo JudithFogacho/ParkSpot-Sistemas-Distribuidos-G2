@@ -79,6 +79,8 @@ function draw() {
         <div><small>Versión (reloj lógico)</small><b>${n.version ?? '—'}</b></div>
         <div><small>Último heartbeat</small><b>${n.dataAgeMs == null ? '—' : (n.dataAgeMs / 1000).toFixed(1) + ' s'}</b></div>
         <div><small>Proceso</small><b>${n.processUp ? 'Activo' : '<span class="down">Detenido</span>'}</b></div>
+        <div><small>Circuit breaker</small><b>${({ closed: 'Cerrado', open: '<span class="down">Abierto</span>', 'half-open': 'Semiabierto' })[n.breaker?.state] ?? '—'}</b></div>
+        <div><small>Fallos seguidos</small><b>${n.breaker?.fails ?? '—'}</b></div>
       </div>
       <div class="seg">${MODES.map(([m, label]) => `<button data-id="${n.id}" data-mode="${m}" class="${n.mode === m ? 'on' : ''}" ${n.processUp ? '' : 'disabled'}><i class="dot ${m}"></i>${label}</button>`).join('')}</div>
       <button class="btn btn-outline" data-demo="${n.id}">Simular 2 usuarios reservando el mismo espacio</button>
