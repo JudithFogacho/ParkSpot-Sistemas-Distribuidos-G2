@@ -82,6 +82,16 @@ lleva una **clave de idempotencia** generada por el cliente: si la respuesta se 
 devuelve la reserva ya creada en vez de crear otra. Si después de 3 intentos no hay respuesta, el usuario ve
 “No pudimos confirmar… reintenta” y el botón reutiliza la misma clave.
 
+Detalles de la idempotencia:
+- La clave puede enviarse en el cuerpo (`idempotencyKey`) o en la cabecera estándar `Idempotency-Key`.
+- Reutilizar una clave para **otra** solicitud (otro espacio) devuelve `422 IDEMPOTENCY_MISMATCH`.
+- Las claves se olvidan a las 24 h (`IDEMPOTENCY_TTL_MS`), para que el estado del nodo no crezca sin límite.
+- **Cancelar es idempotente**: cancelar una reserva ya cancelada devuelve `200` con `alreadyCancelled: true`.
+- El cliente genera la clave con `crypto.randomUUID()` o, si el navegador no lo ofrece (HTTP sin TLS), con
+  `crypto.getRandomValues()`; nunca con `Math.random()`.
+- Cada reserva tiene un identificador interno `res_<UUIDv7>` (RFC 9562, ordenado por tiempo y sin coordinación)
+  además del localizador legible `PS-ddmm-A04-XXX`, cuya unicidad ahora se comprueba antes de asignarlo.
+
 ### 3.6 Fail-fast y circuit breaker
 Si un nodo está `offline` (sin heartbeats), el gateway rechaza inmediatamente las reservas sin esperar timeouts.
 Además, cada nodo tiene un **circuit breaker de tres estados**:

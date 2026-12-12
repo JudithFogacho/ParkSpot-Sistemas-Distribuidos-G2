@@ -68,12 +68,27 @@ try {
     assert.equal(rs.filter((r) => r.status === 201).length, 1);
     assert.equal(rs.filter((r) => r.status === 409).length, 19);
   });
+  await step('la reserva tiene un identificador res_<UUIDv7> además del localizador', async () => {
+    const r = await api(`/api/lots/UC/reservations/${code}`);
+    assert.match(r.data.id, /^res_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+  await step('reutilizar la clave de idempotencia para OTRO espacio → 422', async () => {
+    const other = await freeSpace('UC');
+    const r = await reserve('UC', other, key);
+    assert.equal(r.status, 422);
+    assert.equal(r.data.error, 'IDEMPOTENCY_MISMATCH');
+  });
   await step('cancelar libera el espacio', async () => {
     const r = await api(`/api/lots/UC/reservations/${code}`, { method: 'DELETE' });
     assert.equal(r.status, 200);
     assert.equal(r.data.status, 'cancelada');
     const again = await reserve('UC', sp);
     assert.equal(again.status, 201);
+  });
+  await step('cancelar dos veces es idempotente (200 + alreadyCancelled)', async () => {
+    const r = await api(`/api/lots/UC/reservations/${code}`, { method: 'DELETE' });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.alreadyCancelled, true);
   });
   await step('nodo sin conexión → el gateway lo marca offline y rechaza reservas (503, fail-fast)', async () => {
     await api('/api/admin/nodes/HM/network', { method: 'POST', body: { mode: 'offline' } });

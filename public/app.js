@@ -24,7 +24,16 @@ const icon = (n, cls = 'i') => `<svg class="${cls}" viewBox="0 0 24 24">${P[n]}<
 
 // ── Utilidades ────────────────────────────────────────────────────────────────
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
+// crypto.randomUUID solo existe en contextos seguros (HTTPS o localhost). Si no está, se genera
+// un UUID v4 con crypto.getRandomValues (aleatoriedad criptográfica), nunca con Math.random().
+const uuid = () => {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+};
 const fmtDist = (m) => (m >= 1000 ? `${(m / 1000).toLocaleString('es', { maximumFractionDigits: 1 })} km` : `${m} m`);
 const fmtTime = (t) => new Date(t).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit', hour12: false });
 const fmtDateLong = (t) => new Date(t).toLocaleDateString('es', { day: 'numeric', month: 'long', year: 'numeric' });
@@ -461,7 +470,7 @@ async function submitReservation() {
   try {
     const r = await fetch(`/api/lots/${d.id}/reservations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
       body: JSON.stringify({ spaceId, arrivalTime: store.arrival, userId, idempotencyKey: key }),
     });
     const data = await r.json().catch(() => ({}));

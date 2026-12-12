@@ -308,7 +308,8 @@ const server = http.createServer(async (req, res) => {
       if (!cache[id]) return sendJson(res, 404, { error: 'NOT_FOUND' });
       const body = await readBody(req);
       if (!body.spaceId) return sendJson(res, 400, { error: 'BAD_REQUEST', message: 'Falta spaceId' });
-      body.idempotencyKey ||= crypto.randomUUID();
+      // La clave puede llegar en el cuerpo o en la cabecera estándar Idempotency-Key.
+      body.idempotencyKey ||= req.headers['idempotency-key'] || crypto.randomUUID();
       // Fail-fast (circuit breaker simple): no se intenta contactar un nodo sin conexión.
       if (statusOf(id) === 'offline') {
         logEvent('error', id, `Reserva de ${body.spaceId} rechazada: estacionamiento sin conexión`);
@@ -323,6 +324,7 @@ const server = http.createServer(async (req, res) => {
         if (r.status === 201) logEvent('ok', id, `Reserva confirmada ${r.data.code} (espacio ${body.spaceId})`);
         else if (r.status === 200 && r.data?.replayed) logEvent('ok', id, `Reintento idempotente: se devolvió la reserva existente ${r.data.code} (sin duplicar)`);
         else if (r.status === 409) logEvent('warn', id, `Conflicto: ${r.data.message}`);
+        else if (r.status === 422) logEvent('warn', id, `Clave de idempotencia reutilizada para otra solicitud (${body.spaceId})`);
         return sendJson(res, r.status, r.data);
       } catch (err) {
         // Si el circuito se abrió antes del primer intento, la reserva nunca llegó al nodo.
@@ -343,7 +345,7 @@ const server = http.createServer(async (req, res) => {
       if (statusOf(id) === 'offline') return sendJson(res, 503, { error: 'LOT_UNAVAILABLE', message: 'El estacionamiento no está conectado. Intenta más tarde.' });
       try {
         const r = await forwardWithRetry(id, `/reservations/${m[2]}`, { method: req.method }, `${req.method === 'DELETE' ? 'Cancelación' : 'Consulta'} ${m[2]}`);
-        if (req.method === 'DELETE' && r.ok) logEvent('ok', id, `Reserva ${m[2]} cancelada`);
+        if (req.method === 'DELETE' && r.ok) logEvent('ok', id, r.data?.alreadyCancelled ? `Reserva ${m[2]} ya estaba cancelada (reintento idempotente)` : `Reserva ${m[2]} cancelada`);
         return sendJson(res, r.status, r.data);
       } catch (err) {
         if (err.code === 'CIRCUIT_OPEN' && !err.attempted) return sendCircuitOpen(res, id);

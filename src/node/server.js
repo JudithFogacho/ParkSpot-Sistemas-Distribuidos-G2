@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import {
-  loadLots, paths, sendJson, readBody, fetchJson, makeLogger, writeJsonAtomic, sleep, rand,
+  loadLots, paths, sendJson, readBody, fetchJson, makeLogger, writeJsonAtomic, sleep, rand, uuidv7,
 } from '../shared/util.js';
 
 const LOT_ID = (process.env.LOT_ID || 'UC').toUpperCase();
@@ -36,6 +36,8 @@ const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS || 2000);
 const SENSOR_MIN_MS = Number(process.env.SENSOR_MIN_MS || 2500);
 const SENSOR_MAX_MS = Number(process.env.SENSOR_MAX_MS || 6000);
 const GRACE_MIN = Number(process.env.GRACE_MIN || 15); // tolerancia tras la hora de llegada
+// Las claves de idempotencia se olvidan pasado este tiempo (acota el almacenamiento).
+const IDEMPOTENCY_TTL_MS = Number(process.env.IDEMPOTENCY_TTL_MS || 24 * 3600_000);
 const DATA_FILE = path.join(paths.data, `${LOT_ID}.json`);
 
 const log = makeLogger(`nodo ${LOT_ID}`);
@@ -66,7 +68,7 @@ function initialState() {
     version: 1,
     spaces,
     reservations: {},
-    idempotency: {}, // idempotencyKey -> reservationCode
+    idempotency: {}, // idempotencyKey -> { code, spaceId, at }
   };
 }
 
@@ -130,6 +132,11 @@ function sensorTick() {
 // Expiración de reservas: si pasa la hora de llegada + tolerancia, se libera.
 function expireReservations() {
   const now = Date.now();
+  // Limpieza de claves de idempotencia antiguas (no cambia el estado visible: no sube la versión).
+  for (const [k, v] of Object.entries(state.idempotency)) {
+    const at = typeof v === 'string' ? state.reservations[v]?.createdAt ?? 0 : v.at;
+    if (now - at > IDEMPOTENCY_TTL_MS) delete state.idempotency[k];
+  }
   for (const r of Object.values(state.reservations)) {
     if (r.status === 'activa' && now > r.arrivalTime + GRACE_MIN * 60_000) {
       r.status = 'expirada';
@@ -184,11 +191,17 @@ async function pushSnapshot() {
 }
 
 // ── Lógica de reservas ───────────────────────────────────────────────────────
+/** Localizador legible y único dentro del nodo (se comprueba que no exista ya). */
 function makeCode(spaceId, arrival) {
   const d = new Date(arrival);
   const ddmm = `${String(d.getDate()).padStart(2, '0')}${String(d.getMonth() + 1).padStart(2, '0')}`;
-  const suffix = crypto.randomBytes(2).toString('hex').toUpperCase().slice(0, 3);
-  return `PS-${ddmm}-${spaceId}-${suffix}`;
+  for (let len = 3; ; len++) {
+    for (let i = 0; i < 20; i++) {
+      const suffix = crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, len);
+      const code = `PS-${ddmm}-${spaceId}-${suffix}`;
+      if (!state.reservations[code]) return code;
+    }
+  }
 }
 
 /**
@@ -199,9 +212,15 @@ function makeCode(spaceId, arrival) {
  */
 function createReservation({ spaceId, arrivalTime, userId, idempotencyKey }) {
   // Idempotencia: un reintento de la misma operación devuelve el mismo resultado.
-  if (idempotencyKey && state.idempotency[idempotencyKey]) {
-    const r = state.reservations[state.idempotency[idempotencyKey]];
-    return { status: 200, body: { ...r, replayed: true } };
+  const prior = idempotencyKey && state.idempotency[idempotencyKey];
+  if (prior) {
+    const code = typeof prior === 'string' ? prior : prior.code;
+    const r = state.reservations[code];
+    // La misma clave con OTRA solicitud es un error del cliente, no un reintento.
+    if (r && r.spaceId !== spaceId) {
+      return { status: 422, body: { error: 'IDEMPOTENCY_MISMATCH', message: 'La clave de idempotencia ya se usó para otra solicitud.' } };
+    }
+    if (r) return { status: 200, body: { ...r, replayed: true } };
   }
   const s = spaceById(spaceId);
   if (!s) return { status: 404, body: { error: 'SPACE_NOT_FOUND', message: `El espacio ${spaceId} no existe.` } };
@@ -219,11 +238,12 @@ function createReservation({ spaceId, arrivalTime, userId, idempotencyKey }) {
   }
   const code = makeCode(spaceId, arrival);
   const reservation = {
+    id: `res_${uuidv7()}`, // identificador interno, único y no reutilizable
     code, lotId: LOT_ID, spaceId, userId: userId || 'anon', arrivalTime: arrival,
     createdAt: now, status: 'activa',
   };
   state.reservations[code] = reservation;
-  if (idempotencyKey) state.idempotency[idempotencyKey] = code;
+  if (idempotencyKey) state.idempotency[idempotencyKey] = { code, spaceId, at: now };
   s.status = 'reservado';
   s.reservationCode = code;
   s.updatedAt = now;
@@ -234,6 +254,8 @@ function createReservation({ spaceId, arrivalTime, userId, idempotencyKey }) {
 function cancelReservation(code) {
   const r = state.reservations[code];
   if (!r) return { status: 404, body: { error: 'NOT_FOUND', message: 'Reserva no encontrada.' } };
+  // Idempotente: cancelar dos veces (p. ej. un reintento tras perder la respuesta) no es un error.
+  if (r.status === 'cancelada') return { status: 200, body: { ...r, alreadyCancelled: true } };
   if (r.status !== 'activa') return { status: 409, body: { error: 'NOT_ACTIVE', message: `La reserva está ${r.status}.` } };
   r.status = 'cancelada';
   const s = spaceById(r.spaceId);
