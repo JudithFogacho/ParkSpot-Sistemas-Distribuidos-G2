@@ -27,6 +27,12 @@ const BACKOFF_CAP_MS = Number(process.env.BACKOFF_CAP_MS || 2000);
 // Circuit breaker: se abre tras BREAKER_FAILS fallos seguidos y prueba de nuevo tras BREAKER_OPEN_MS.
 const BREAKER_FAILS = Number(process.env.BREAKER_FAILS || 5);
 const BREAKER_OPEN_MS = Number(process.env.BREAKER_OPEN_MS || 10000);
+// Control de carga: token bucket por cliente y límites de conexiones SSE.
+const RATE_LIMIT_RPS = Number(process.env.RATE_LIMIT_RPS || 20);
+const RATE_LIMIT_BURST = Number(process.env.RATE_LIMIT_BURST || 40);
+const SSE_MAX_PER_IP = Number(process.env.SSE_MAX_PER_IP || 10);
+const SSE_MAX_TOTAL = Number(process.env.SSE_MAX_TOTAL || 2000);
+const SSE_MAX_BUFFER = Number(process.env.SSE_MAX_BUFFER || 256 * 1024); // bytes pendientes por cliente
 const GATEWAY_ID = process.env.GATEWAY_ID || 'gw-1';
 // Versión de la imagen (se fija al construirla: --build-arg APP_VERSION=2.0.0).
 const APP_VERSION = process.env.APP_VERSION || '1.0.0';
@@ -47,12 +53,52 @@ for (const pair of (process.env.NODE_URLS || '').split(',').filter(Boolean)) {
 const cache = Object.fromEntries(lots.map((l) => [l.id, { snapshot: null, lastSeen: 0, url: nodeUrls[l.id] }]));
 const lastStatus = {};
 
+// ── Control de carga ─────────────────────────────────────────────────────────
+// Token bucket por IP: cada cliente tiene un cubo de RATE_LIMIT_BURST fichas que se
+// rellena a RATE_LIMIT_RPS fichas/s; cada petición gasta una. Sin fichas → 429.
+const buckets = new Map();
+// Detrás de un Ingress o balanceador de confianza (TRUST_PROXY=1) la IP real viene en X-Forwarded-For.
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const clientIp = (req) => (TRUST_PROXY && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim())
+  || req.socket.remoteAddress || 'desconocido';
+function takeToken(ip) {
+  const now = Date.now();
+  const b = buckets.get(ip) || { tokens: RATE_LIMIT_BURST, at: now };
+  b.tokens = Math.min(RATE_LIMIT_BURST, b.tokens + ((now - b.at) / 1000) * RATE_LIMIT_RPS);
+  b.at = now;
+  buckets.set(ip, b);
+  if (b.tokens < 1) return Math.ceil((1 - b.tokens) / RATE_LIMIT_RPS); // segundos hasta la próxima ficha
+  b.tokens -= 1;
+  return 0;
+}
+// Se olvidan los cubos inactivos para no acumular memoria.
+setInterval(() => {
+  const limit = Date.now() - 60_000;
+  for (const [ip, b] of buckets) if (b.at < limit) buckets.delete(ip);
+}, 30_000).unref();
+
+function sendTooMany(res, retryAfterS, message) {
+  res.setHeader('Retry-After', String(Math.max(1, retryAfterS)));
+  return sendJson(res, 429, { error: 'TOO_MANY_REQUESTS', retryAfterS: Math.max(1, retryAfterS), message });
+}
+
 // ── Registro de eventos y SSE ────────────────────────────────────────────────
 const events = [];
 const sseClients = new Set();
+const sseByIp = new Map();
 function broadcast(type, data) {
   const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const c of sseClients) c.write(msg);
+  for (const c of sseClients) {
+    // Contrapresión: si un cliente no consume sus eventos (red lenta o pestaña congelada),
+    // su búfer crece. Pasado SSE_MAX_BUFFER se le desconecta; al reconectarse recibe el
+    // estado completo, así que no pierde consistencia.
+    if (c.writableLength > SSE_MAX_BUFFER) {
+      log(`Cliente SSE lento desconectado (${c.writableLength} bytes pendientes)`);
+      c.destroy();
+      continue;
+    }
+    c.write(msg);
+  }
 }
 function logEvent(level, lotId, message) {
   const e = { id: crypto.randomUUID(), ts: Date.now(), level, lotId, message };
@@ -284,12 +330,28 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && p === '/api/events') {
+      const ip = clientIp(req);
+      const open = sseByIp.get(ip) || 0;
+      if (open >= SSE_MAX_PER_IP || sseClients.size >= SSE_MAX_TOTAL) {
+        return sendTooMany(res, 5, 'Demasiadas conexiones en tiempo real abiertas desde este cliente.');
+      }
+      sseByIp.set(ip, open + 1);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
       res.write(`event: lots\ndata: ${JSON.stringify(allSummaries())}\n\n`);
       sseClients.add(res);
       const ping = setInterval(() => res.write(': ping\n\n'), 15000);
-      req.on('close', () => { clearInterval(ping); sseClients.delete(res); });
+      res.on('close', () => {
+        clearInterval(ping);
+        sseClients.delete(res);
+        const n = (sseByIp.get(ip) || 1) - 1;
+        if (n > 0) sseByIp.set(ip, n); else sseByIp.delete(ip);
+      });
       return;
+    }
+    // Limitación de tasa para el resto de la API pública.
+    if (p.startsWith('/api/')) {
+      const wait = takeToken(clientIp(req));
+      if (wait) return sendTooMany(res, wait, 'Demasiadas solicitudes seguidas. Espera un momento e inténtalo de nuevo.');
     }
 
     if (req.method === 'GET' && p === '/api/lots') return sendJson(res, 200, allSummaries());
@@ -323,6 +385,7 @@ const server = http.createServer(async (req, res) => {
         const r = await forwardWithRetry(id, '/reservations', { method: 'POST', body }, `Reserva ${body.spaceId}`);
         if (r.status === 201) logEvent('ok', id, `Reserva confirmada ${r.data.code} (espacio ${body.spaceId})`);
         else if (r.status === 200 && r.data?.replayed) logEvent('ok', id, `Reintento idempotente: se devolvió la reserva existente ${r.data.code} (sin duplicar)`);
+        else if (r.status === 409 && r.data?.error === 'USER_LIMIT') logEvent('warn', id, `Límite de reservas activas alcanzado por ${body.userId}`);
         else if (r.status === 409) logEvent('warn', id, `Conflicto: ${r.data.message}`);
         else if (r.status === 422) logEvent('warn', id, `Clave de idempotencia reutilizada para otra solicitud (${body.spaceId})`);
         return sendJson(res, r.status, r.data);
@@ -389,9 +452,11 @@ const server = http.createServer(async (req, res) => {
       if (!free.length) return sendJson(res, 409, { error: 'No hay espacios libres para la demostración' });
       const space = free[Math.floor(Math.random() * free.length)];
       logEvent('info', id, `Demo de concurrencia: usuarios "Ana" y "Luis" reservan ${space.id} simultáneamente`);
+      // Cada demo usa identificadores de usuario nuevos para no chocar con el límite de reservas por usuario.
+      const run = crypto.randomBytes(3).toString('hex');
       const attempt = (user) => fetchJson(`http://localhost:${PORT}/api/lots/${id}/reservations`, {
         method: 'POST', timeoutMs: 15000,
-        body: { spaceId: space.id, userId: user, arrivalTime: Date.now() + 30 * 60_000, idempotencyKey: crypto.randomUUID() },
+        body: { spaceId: space.id, userId: `demo-${user.toLowerCase()}-${run}`, arrivalTime: Date.now() + 30 * 60_000, idempotencyKey: crypto.randomUUID() },
       }).then((r) => ({ user, status: r.status, data: r.data })).catch((e) => ({ user, status: 0, data: { message: e.message } }));
       const results = await Promise.all([attempt('Ana'), attempt('Luis')]);
       return sendJson(res, 200, { spaceId: space.id, results });

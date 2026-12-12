@@ -37,6 +37,9 @@ const SENSOR_MIN_MS = Number(process.env.SENSOR_MIN_MS || 2500);
 const SENSOR_MAX_MS = Number(process.env.SENSOR_MAX_MS || 6000);
 const GRACE_MIN = Number(process.env.GRACE_MIN || 15); // tolerancia tras la hora de llegada
 // Las claves de idempotencia se olvidan pasado este tiempo (acota el almacenamiento).
+// Máximo de reservas activas simultáneas de un mismo usuario en este estacionamiento
+// (evita que una persona o un bot acapare espacios).
+const MAX_ACTIVE_PER_USER = Number(process.env.MAX_ACTIVE_PER_USER || 2);
 const IDEMPOTENCY_TTL_MS = Number(process.env.IDEMPOTENCY_TTL_MS || 24 * 3600_000);
 const DATA_FILE = path.join(paths.data, `${LOT_ID}.json`);
 
@@ -235,6 +238,15 @@ function createReservation({ spaceId, arrivalTime, userId, idempotencyKey }) {
       status: 409,
       body: { error: 'SPACE_TAKEN', message: `El espacio ${spaceId} ya no está disponible (${s.status}).`, currentStatus: s.status, version: state.version },
     };
+  }
+  if (userId && userId !== 'anon') {
+    const active = Object.values(state.reservations).filter((r) => r.userId === userId && r.status === 'activa').length;
+    if (active >= MAX_ACTIVE_PER_USER) {
+      return {
+        status: 409,
+        body: { error: 'USER_LIMIT', message: `Ya tienes ${active} reservas activas en este estacionamiento (máximo ${MAX_ACTIVE_PER_USER}). Cancela una para reservar otra.` },
+      };
+    }
   }
   const code = makeCode(spaceId, arrival);
   const reservation = {
