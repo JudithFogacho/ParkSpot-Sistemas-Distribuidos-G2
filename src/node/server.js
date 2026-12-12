@@ -427,6 +427,26 @@ const server = http.createServer(async (req, res) => {
         if (mode !== 'offline') pushSnapshot(); // reconciliación inmediata al reconectar
         return sendJson(res, 200, { lotId: LOT_ID, mode });
       }
+      // Respaldo: estado completo del nodo (lo pide el CronJob de respaldos).
+      if (req.method === 'GET' && p === '/admin/backup') {
+        return sendJson(res, 200, { ...state, backupAt: Date.now() });
+      }
+      // Restauración desde un respaldo (p. ej. tras perder el volumen). Se crea una NUEVA
+      // encarnación (epoch) para que los gateways acepten el estado aunque su versión sea menor.
+      if (req.method === 'POST' && p === '/admin/restore') {
+        const { state: saved } = await readBody(req);
+        if (saved?.lotId !== LOT_ID || !Array.isArray(saved.spaces)) {
+          return sendJson(res, 400, { error: 'INVALID_BACKUP', message: `El respaldo no es de ${LOT_ID}.` });
+        }
+        const { backupAt, ...rest } = saved;
+        Object.keys(state).forEach((k) => delete state[k]);
+        Object.assign(state, rest, { epoch: crypto.randomUUID() });
+        state.reassignments ||= [];
+        state.idempotency ||= {};
+        commit(`estado restaurado desde un respaldo del ${new Date(backupAt || Date.now()).toISOString()}`);
+        writeJsonAtomic(DATA_FILE, state);
+        return sendJson(res, 200, { lotId: LOT_ID, version: state.version, epoch: state.epoch });
+      }
       // Simulación: un vehículo sin reserva ocupa un espacio reservado.
       if (req.method === 'POST' && p === '/admin/intruder') {
         const { spaceId } = await readBody(req);
