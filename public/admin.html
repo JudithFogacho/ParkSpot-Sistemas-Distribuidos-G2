@@ -29,6 +29,13 @@
     .log .lv { font-weight: 800; font-size: 12px; }
     .lv-ok { color: var(--green); } .lv-warn { color: var(--amber); } .lv-error { color: var(--red); } .lv-info { color: var(--primary); }
     .demo-out { font-size: 13px; background: var(--bg); border-radius: 10px; padding: 10px 12px; line-height: 1.6; }
+    .slo { padding: 20px 24px; margin-bottom: 28px; }
+    .slo h2 { margin: 0 0 6px; font-size: 18px; }
+    .slo p { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
+    .slo table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .slo th, .slo td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+    .slo th { color: var(--muted); font-weight: 700; font-size: 12px; text-transform: uppercase; }
+    .met { color: var(--green); font-weight: 800; } .unmet { color: var(--red); font-weight: 800; }
     .help { color: var(--muted); line-height: 1.6; max-width: 820px; margin: 0 0 28px; }
     code { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; font-size: 13px; }
   </style>
@@ -46,6 +53,7 @@
       Para una caída real del proceso, detén el nodo (p. ej. <code>docker compose stop node-hm</code>).
     </p>
     <div class="nodes" id="nodes"></div>
+    <section class="card slo" id="slo"></section>
     <section class="card log">
       <h2>Registro de eventos del gateway <span class="conn-pill" id="conn"><span class="dot offline"></span>…</span></h2>
       <ul id="log"></ul>
@@ -135,6 +143,23 @@ function draw() {
   });
 }
 
+const fmtMs = (v) => (v == null ? '—' : v === null || !isFinite(v) ? '> 8 s' : `≤ ${v} ms`);
+async function loadSlo() {
+  const el = document.getElementById('slo');
+  try {
+    const [c, r] = await Promise.all([fetch('/api/cluster').then((x) => x.json()), fetch('/api/slo').then((x) => x.json())]);
+    const mode = c.mode === 'k8s' ? 'elección por Lease de Kubernetes' : 'una sola réplica (sin Kubernetes)';
+    el.innerHTML = `<h2>Coordinación y SLO del clúster</h2>
+      <p>Réplica líder: <b>${esc(r.leader || c.leader || '—')}</b> (término ${esc(r.term ?? c.term)}, ${mode}). Esta página la sirve <b>${esc(c.gatewayId)}</b>.
+      La líder junta las métricas de ${esc(r.replicas ?? 0)}/${esc(r.replicasTotal ?? 0)} réplicas · ventana de ${esc(r.windowMin ?? '—')} min.</p>
+      ${r.indicators ? `<table><thead><tr><th>Indicador</th><th>Peticiones</th><th>Disponibilidad</th><th>p95</th><th>p99</th><th>Objetivo</th><th>Estado</th></tr></thead><tbody>
+      ${r.indicators.map((i) => `<tr><td>${esc(i.name)}</td><td>${i.requests}</td><td>${i.availability == null ? '—' : i.availability.toFixed(2) + ' %'}</td>
+        <td>${fmtMs(i.p95)}</td><td>${fmtMs(i.p99)}</td>
+        <td>${i.target.availability} % · p95 ${i.target.p95} ms · p99 ${i.target.p99} ms</td>
+        <td class="${i.met ? 'met' : 'unmet'}">${i.met ? 'Cumple' : 'No cumple'}</td></tr>`).join('')}</tbody></table>` : esc(r.message || '')}`;
+  } catch { el.innerHTML = '<h2>Coordinación y SLO del clúster</h2><p>No disponible.</p>'; }
+}
+
 function addLog(e) {
   const ul = document.getElementById('log');
   const li = document.createElement('li');
@@ -149,6 +174,8 @@ es.onerror = () => document.getElementById('conn').innerHTML = '<span class="dot
 es.addEventListener('log', (e) => addLog(JSON.parse(e.data)));
 load();
 setInterval(load, 1500);
+loadSlo();
+setInterval(loadSlo, 5000);
 </script>
 </body>
 </html>

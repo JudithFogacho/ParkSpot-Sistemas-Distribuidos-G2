@@ -21,7 +21,9 @@ spec:
         component: gateway
         parkspot/role: gateway   # usado por las NetworkPolicy
     spec:
-      automountServiceAccountToken: false   # el pod no necesita hablar con la API de Kubernetes
+      # Cuenta propia: el token solo sirve para la elección de líder (Role con permisos sobre Leases).
+      serviceAccountName: parkspot-gateway
+      automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000      # usuario "node" de la imagen node:alpine
@@ -45,6 +47,14 @@ spec:
                   fieldPath: metadata.name
             - name: NODE_URLS
               value: "UC=http://parkspot-node-uc:4001,CC=http://parkspot-node-cc:4002,HM=http://parkspot-node-hm:4003"
+            - name: LEADER_ELECTION     # las réplicas eligen una líder con un Lease (k8s/rbac.yml)
+              value: "k8s"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: GATEWAY_PEERS_DNS   # la líder junta las métricas de todas las réplicas
+              value: "parkspot-gateway-headless:3000"
             - name: NODE_KEYS_SECRET   # secreto maestro de las claves de los nodos (Secret creado por scripts/k8s.sh)
               valueFrom:
                 secretKeyRef: { name: parkspot-secrets, key: node-keys-secret, optional: true }

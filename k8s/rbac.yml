@@ -1,0 +1,34 @@
+# Identidad del gateway para la elección de líder. Mínimo privilegio: solo puede leer,
+# crear y actualizar objetos Lease de su propio namespace; nada más de la API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: parkspot-gateway
+  namespace: parkspot
+  labels: { app: parkspot, component: gateway }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: parkspot-leader-election
+  namespace: parkspot
+  labels: { app: parkspot, component: gateway }
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: parkspot-gateway-leader-election
+  namespace: parkspot
+  labels: { app: parkspot, component: gateway }
+subjects:
+  - kind: ServiceAccount
+    name: parkspot-gateway
+    namespace: parkspot
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: parkspot-leader-election

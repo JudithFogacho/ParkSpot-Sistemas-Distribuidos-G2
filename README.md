@@ -142,12 +142,34 @@ Estar dentro de la red no da ningún privilegio:
 - Sin secretos configurados todo funciona igual, pero los procesos avisan de que la autenticación está desactivada
   (solo para desarrollo). `npm start` genera un secreto nuevo en cada arranque.
 
-### 3.9 Operación autónoma y reconciliación
+### 3.9 Elección de líder entre réplicas del gateway y SLO del clúster
+Las réplicas del gateway son pares sin estado, pero hay tareas que deben hacerse **una sola vez** en todo el clúster.
+Para eso eligen una líder con un **Lease de Kubernetes** (`coordination.k8s.io/v1`, guardado en etcd, que usa Raft):
+
+| Parámetro | Valor | Significado |
+|---|---|---|
+| Duración del Lease | 15 s | Si la líder no renueva en ese tiempo, otra réplica puede tomarlo |
+| Plazo de renovación | 10 s | La líder renuncia si no logra renovar antes: nunca hay dos líderes a la vez |
+| Reintento | 2 s | Frecuencia con la que se renueva o se intenta tomar |
+| Término (`leaseTransitions`) | +1 por cambio | Token de exclusión: acompaña las tareas de la líder |
+
+Las escrituras usan `resourceVersion` (concurrencia optimista): si dos réplicas intentan tomar el Lease a la vez, una
+recibe `409` y pierde. Al apagarse (SIGTERM), la líder **libera** el Lease y otra lo toma en ~2 s; si la líder cae de
+golpe, en ≤ 17 s. Probado en Minikube con 3 réplicas.
+
+**Tarea de la líder: SLO del clúster.** Cada réplica mide sus peticiones en histogramas por minuto (últimos 10 min).
+La líder pide los histogramas a todas las réplicas (Service headless, petición firmada), los suma y calcula
+disponibilidad, p95 y p99 de consultas y reservas frente a los objetivos del diseño (99,9 % · 200/500 ms y
+99,5 % · 800/3000 ms). Registra en el log cuando un SLO deja de cumplirse o se recupera. `GET /api/slo` en cualquier
+réplica devuelve el informe (las demás lo piden a la líder) y el panel `/admin` lo muestra. Sin Kubernetes, la única
+réplica es la líder.
+
+### 3.10 Operación autónoma y reconciliación
 Mientras un nodo está desconectado, **sus sensores siguen funcionando** y su estado local sigue cambiando y
 persistiéndose. Al reconectarse envía su snapshot completo y el gateway registra la reconciliación
 (“reconciliado v12 → v31, 19 cambios ocurridos sin conexión”).
 
-### 3.10 Conflictos con el mundo físico: check-in y reubicación
+### 3.11 Conflictos con el mundo físico: check-in y reubicación
 ¿Qué pasa si alguien que no conoce el sistema estaciona en un espacio reservado? **El mundo físico prevalece**: no se
 puede deshacer un auto estacionado, así que el sistema se adapta.
 - **Espacios de contingencia:** los últimos `CONTINGENCY_SPACES` (2) espacios de cada estacionamiento no se pueden
@@ -162,11 +184,11 @@ puede deshacer un auto estacionado, así que el sistema se adapta.
 - La simulación lo provoca al azar (`INTRUDER_RATE`, 1 % por lectura de sensores) o desde el panel `/admin` con
   «Simular un vehículo sin reserva en un espacio reservado».
 
-### 3.11 Persistencia y recuperación
+### 3.12 Persistencia y recuperación
 Cada nodo guarda su estado en `data/<ID>.json` con **escritura atómica** (archivo temporal + renombrado). Si el proceso
 se detiene, al reiniciar recupera espacios, reservas y claves de idempotencia.
 
-### 3.12 Otras reglas
+### 3.13 Otras reglas
 - Las reservas expiran 15 min después de la hora de llegada si nadie las usa (el espacio se libera).
 - El usuario puede **cancelar** una reserva activa desde la pantalla de confirmación o desde “Mis reservas” en el
   inicio (con confirmación en dos pasos). La cancelación también la decide el nodo dueño: libera el espacio al instante
@@ -254,6 +276,8 @@ npm run reset
 | GET / DELETE | `/api/lots/:id/reservations/:code` | Consultar / cancelar reserva (cancelar es idempotente) |
 | POST | `/api/lots/:id/reservations/:code/checkin` | Registrar la llegada (idempotente) |
 | POST | `/api/admin/nodes/:id/intruder` | Simular un vehículo sin reserva en un espacio reservado |
+| GET | `/api/cluster` | Réplica que responde, réplica líder y término |
+| GET | `/api/slo` | Informe de SLO del clúster (lo calcula la réplica líder) |
 | GET | `/api/events` | Server-Sent Events (`lots`, `lot`, `log`, `reassigned`) |
 | POST | `/api/admin/nodes/:id/network` | `{ mode: online \| intermittent \| offline }` |
 | POST | `/api/admin/nodes/:id/conflict-demo` | Dos reservas simultáneas al mismo espacio |
