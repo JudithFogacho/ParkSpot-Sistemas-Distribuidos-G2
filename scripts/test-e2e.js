@@ -153,6 +153,18 @@ try {
     assert.equal(perSpace.size, active.length, 'no puede haber 2 reservas activas en un mismo espacio');
     assert.ok(outcomes.every((s) => [200, 201, 409, 503].includes(s)), `resultados: ${outcomes}`);
   });
+  await step('heartbeat condicional: sin cambios se envían heartbeats ligeros', async () => {
+    const hb = (await api('/api/admin/nodes')).data.nodes.find((x) => x.id === 'UC').heartbeats;
+    assert.ok(hb.full > 0 && hb.light > 0, JSON.stringify(hb));
+    assert.ok(hb.bytesLight / hb.light < hb.bytesFull / hb.full / 5, 'el heartbeat ligero debe ser mucho más pequeño');
+  });
+  await step('heartbeat condicional: si la réplica no tiene esa versión, pide el snapshot completo', async () => {
+    const body = { heartbeat: { lotId: 'UC', epoch: 'otra-encarnacion', version: 1 } };
+    const headers = signedHeaders(deriveNodeKey(SECRET, 'UC'), 'UC', 'POST', '/internal/sync', body);
+    const r = await api('/internal/sync', { method: 'POST', body, headers });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.needSnapshot, true);
+  });
   await step('seguridad: un heartbeat sin firma se rechaza (401) y no cambia la dirección del nodo', async () => {
     const snap = (await api('/api/lots/UC')).data;
     const r = await api('/internal/sync', { method: 'POST', body: { url: 'http://atacante:9999', snapshot: { lotId: 'UC', epoch: 'x', version: 1e9, spaces: [], free: 99, total: 99 } } });

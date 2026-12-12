@@ -95,6 +95,8 @@ function draw() {
         <div><small>Proceso</small><b>${n.processUp ? 'Activo' : '<span class="down">Detenido</span>'}</b></div>
         <div><small>Circuit breaker</small><b>${({ closed: 'Cerrado', open: '<span class="down">Abierto</span>', 'half-open': 'Semiabierto' })[n.breaker?.state] ?? '—'}</b></div>
         <div><small>Fallos seguidos</small><b>${n.breaker?.fails ?? '—'}</b></div>
+        <div><small>Heartbeats completos / ligeros</small><b>${n.heartbeats ? `${n.heartbeats.full} / ${n.heartbeats.light}` : '—'}</b></div>
+        <div><small>Datos enviados (ahorro)</small><b>${n.heartbeats ? `${((n.heartbeats.bytesFull + n.heartbeats.bytesLight) / 1024).toFixed(0)} KB (${Math.round(100 * (1 - (n.heartbeats.bytesFull + n.heartbeats.bytesLight) / Math.max(1, (n.heartbeats.full + n.heartbeats.light) * (n.heartbeats.bytesFull / Math.max(1, n.heartbeats.full)))))} %)` : '—'}</b></div>
       </div>
       <div class="seg">${MODES.map(([m, label]) => `<button data-id="${n.id}" data-mode="${m}" class="${n.mode === m ? 'on' : ''}" ${n.processUp ? '' : 'disabled'}><i class="dot ${m}"></i>${label}</button>`).join('')}</div>
       <button class="btn btn-outline" data-demo="${n.id}">Simular 2 usuarios reservando el mismo espacio</button>

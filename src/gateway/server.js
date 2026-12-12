@@ -355,7 +355,20 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 401, { error: 'UNAUTHORIZED', message: why });
         }
       }
-      const { snapshot, url: nodeUrl } = JSON.parse(raw || '{}');
+      const { snapshot, heartbeat, url: nodeUrl } = JSON.parse(raw || '{}');
+      // Heartbeat ligero: solo confirma que el nodo sigue vivo y en qué versión está.
+      if (!snapshot && heartbeat?.lotId && cache[heartbeat.lotId]) {
+        if (NODE_KEYS_SECRET && heartbeat.lotId !== keyId) return sendJson(res, 403, { error: 'FORBIDDEN' });
+        const c = cache[heartbeat.lotId];
+        if (c.snapshot && c.snapshot.epoch === heartbeat.epoch && c.snapshot.version === heartbeat.version) {
+          const was = statusOf(heartbeat.lotId);
+          c.lastSeen = Date.now();
+          if (was !== 'online') broadcast('lots', allSummaries());
+          return sendJson(res, 200, { ok: true });
+        }
+        // Esta réplica no tiene esa versión (es nueva o perdió un snapshot): pide el estado completo.
+        return sendJson(res, 200, { ok: true, needSnapshot: true });
+      }
       if (!snapshot?.lotId || !cache[snapshot.lotId]) return sendJson(res, 400, { error: 'lotId desconocido' });
       if (NODE_KEYS_SECRET && snapshot.lotId !== keyId) {
         logEvent('error', keyId, `Heartbeat rechazado: el nodo ${keyId} intentó publicar datos de ${snapshot.lotId}`);
@@ -466,12 +479,14 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/admin/nodes') {
       const nodes = await Promise.all(lots.map(async (l) => {
         let mode = null;
+        let heartbeats = null;
         try {
           const r = await nodeFetch(l.id, '/admin/state', { timeoutMs: 800 });
           mode = r.data?.mode ?? null;
+          heartbeats = r.data?.heartbeats ?? null;
         } catch { /* proceso caído */ }
         const b = breakers[l.id];
-        return { ...lotSummary(l), mode, processUp: mode !== null, url: cache[l.id].url, breaker: { state: b.state, fails: b.fails } };
+        return { ...lotSummary(l), mode, processUp: mode !== null, url: cache[l.id].url, breaker: { state: b.state, fails: b.fails }, heartbeats };
       }));
       return sendJson(res, 200, { gatewayId: GATEWAY_ID, nodes, events: events.slice(-80) });
     }
