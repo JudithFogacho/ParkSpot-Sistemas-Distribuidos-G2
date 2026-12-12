@@ -147,11 +147,26 @@ Mientras un nodo está desconectado, **sus sensores siguen funcionando** y su es
 persistiéndose. Al reconectarse envía su snapshot completo y el gateway registra la reconciliación
 (“reconciliado v12 → v31, 19 cambios ocurridos sin conexión”).
 
-### 3.10 Persistencia y recuperación
+### 3.10 Conflictos con el mundo físico: check-in y reubicación
+¿Qué pasa si alguien que no conoce el sistema estaciona en un espacio reservado? **El mundo físico prevalece**: no se
+puede deshacer un auto estacionado, así que el sistema se adapta.
+- **Espacios de contingencia:** los últimos `CONTINGENCY_SPACES` (2) espacios de cada estacionamiento no se pueden
+  reservar (`409 CONTINGENCY`); se ven en gris como «Contingencia» y se usan para reubicar.
+- **Detección:** si el sensor detecta un vehículo en un espacio reservado sin check-in, el espacio pasa a ocupado y la
+  reserva se reubica en un espacio de contingencia o, si no hay, en el libre más cercano (mismo pasillo primero). Si no
+  queda ninguno, la reserva pasa a `conflicto`.
+- **Aviso en tiempo real:** el nodo publica la reubicación en su snapshot, el gateway la emite por SSE (`reassigned`) y
+  la app del usuario afectado muestra «Te reubicamos en el espacio E07» y actualiza su reserva.
+- **Check-in:** «Ya llegué: registrar llegada» (en la vida real, un QR en la entrada) marca la reserva como
+  `completada` y el espacio como ocupado. Es idempotente.
+- La simulación lo provoca al azar (`INTRUDER_RATE`, 1 % por lectura de sensores) o desde el panel `/admin` con
+  «Simular un vehículo sin reserva en un espacio reservado».
+
+### 3.11 Persistencia y recuperación
 Cada nodo guarda su estado en `data/<ID>.json` con **escritura atómica** (archivo temporal + renombrado). Si el proceso
 se detiene, al reiniciar recupera espacios, reservas y claves de idempotencia.
 
-### 3.11 Otras reglas
+### 3.12 Otras reglas
 - Las reservas expiran 15 min después de la hora de llegada si nadie las usa (el espacio se libera).
 - El usuario puede **cancelar** una reserva activa desde la pantalla de confirmación o desde “Mis reservas” en el
   inicio (con confirmación en dos pasos). La cancelación también la decide el nodo dueño: libera el espacio al instante
@@ -236,8 +251,10 @@ npm run reset
 | GET | `/api/lots` | Lista integrada con estado, libres, distancia y frescura |
 | GET | `/api/lots/:id` | Detalle con espacios (lectura directa al nodo, con respaldo en caché) |
 | POST | `/api/lots/:id/reservations` | `{ spaceId, arrivalTime, userId, idempotencyKey }` → 201 / 200 (reintento) / 409 / 503 / 504 |
-| GET / DELETE | `/api/lots/:id/reservations/:code` | Consultar / cancelar reserva |
-| GET | `/api/events` | Server-Sent Events (`lots`, `lot`, `log`) |
+| GET / DELETE | `/api/lots/:id/reservations/:code` | Consultar / cancelar reserva (cancelar es idempotente) |
+| POST | `/api/lots/:id/reservations/:code/checkin` | Registrar la llegada (idempotente) |
+| POST | `/api/admin/nodes/:id/intruder` | Simular un vehículo sin reserva en un espacio reservado |
+| GET | `/api/events` | Server-Sent Events (`lots`, `lot`, `log`, `reassigned`) |
 | POST | `/api/admin/nodes/:id/network` | `{ mode: online \| intermittent \| offline }` |
 | POST | `/api/admin/nodes/:id/conflict-demo` | Dos reservas simultáneas al mismo espacio |
 | POST | `/internal/sync` | Heartbeat de un nodo (uso interno) |

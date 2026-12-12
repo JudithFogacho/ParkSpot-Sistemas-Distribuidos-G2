@@ -179,6 +179,7 @@ svg.i { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none;
 .sq.free { border-color: var(--green); background: var(--green-50); }
 .sq.sel { border-color: var(--primary); background: var(--primary); }
 .sq.occ { border-color: var(--red); background: var(--red-50); }
+.sq.cont { background: #f1f2f7; border-color: #c9ccd8; }
 .aisle-label { display: flex; align-items: center; gap: 16px; color: var(--muted); font-size: 13px; font-weight: 700; letter-spacing: .14em; margin: 28px 0 16px; }
 .aisle-label::before, .aisle-label::after { content: ''; flex: 1; height: 1px; background: var(--line); }
 .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
@@ -189,6 +190,9 @@ svg.i { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none;
 .space:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 8px 16px rgba(62, 142, 104, .15); }
 .space:disabled { cursor: not-allowed; background: var(--red-50); border-color: transparent; color: #d88a91; }
 .space:disabled b { color: #c08a90; }
+.space.contingency:disabled { background: #f1f2f7; color: #8a8fa3; }
+.space.contingency:disabled b { color: #8a8fa3; }
+.notice { background: #fff6e8; border: 1px solid #f3d9ad; color: #8a5a12; border-radius: 12px; padding: 12px 14px; margin: 14px 0 0; line-height: 1.5; text-align: left; }
 .space.selected { background: var(--primary); border-color: var(--primary); color: #fff; box-shadow: var(--shadow-primary); }
 .space.selected b { color: #fff; }
 .space.flash { animation: flash 1s ease; }

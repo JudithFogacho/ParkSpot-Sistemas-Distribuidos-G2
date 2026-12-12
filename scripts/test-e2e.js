@@ -24,7 +24,7 @@ start('src/gateway/server.js', {
   NODE_URLS: lots.map((l, i) => `${l.id}=http://localhost:${nodePort(i)}`).join(','),
 });
 lots.forEach((l, i) => start('src/node/server.js', {
-  LOT_ID: l.id, PORT: String(nodePort(i)), GATEWAY_URL: `http://localhost:${GW}`, HEARTBEAT_MS: '1000',
+  LOT_ID: l.id, PORT: String(nodePort(i)), GATEWAY_URL: `http://localhost:${GW}`, HEARTBEAT_MS: '1000', INTRUDER_RATE: '0',
 }));
 
 const api = (p, o = {}) => fetchJson(`http://localhost:${GW}${p}`, { timeoutMs: 15000, ...o, headers: { Authorization: `Bearer ${ADMIN}`, ...o.headers } });
@@ -152,6 +152,42 @@ try {
     const perSpace = new Set(active.map((r) => r.spaceId));
     assert.equal(perSpace.size, active.length, 'no puede haber 2 reservas activas en un mismo espacio');
     assert.ok(outcomes.every((s) => [200, 201, 409, 503].includes(s)), `resultados: ${outcomes}`);
+  });
+  await step('los espacios de contingencia se ven como tales y no se pueden reservar (409 CONTINGENCY)', async () => {
+    await sleep(2500); // tras el modo intermitente, el circuit breaker de UC puede seguir abierto
+    const spaces = (await api('/api/lots/UC')).data.spaces;
+    const cont = spaces.filter((s) => s.status === 'contingencia').map((s) => s.id);
+    assert.deepEqual(cont.filter((id) => ['E07', 'E08'].includes(id)), cont, `contingencia: ${cont}`);
+    if (cont.length) {
+      const r = await reserve('UC', cont[0]);
+      assert.equal(r.status, 409);
+      assert.equal(r.data.error, 'CONTINGENCY');
+    }
+  });
+  let moved;
+  await step('vehículo sin reserva en un espacio reservado → el espacio queda ocupado y la reserva se reubica', async () => {
+    const s = await freeSpace('UC');
+    const r = await reserve('UC', s);
+    assert.equal(r.status, 201);
+    const n = await api('/api/admin/nodes/UC/intruder', { method: 'POST', body: { spaceId: s } });
+    assert.equal(n.status, 200);
+    assert.equal(n.data.from, s);
+    assert.ok(n.data.to && n.data.to !== s, 'debe reubicarse en otro espacio');
+    const after = await api(`/api/lots/UC/reservations/${r.data.code}`);
+    assert.equal(after.data.spaceId, n.data.to);
+    assert.equal(after.data.reassignedFrom, s);
+    const spaces = (await api('/api/lots/UC')).data.spaces;
+    assert.equal(spaces.find((x) => x.id === s).status, 'ocupado');
+    assert.equal(spaces.find((x) => x.id === n.data.to).status, 'reservado');
+    moved = after.data;
+  });
+  await step('check-in: la reserva pasa a completada y el espacio a ocupado (idempotente)', async () => {
+    const r = await api(`/api/lots/UC/reservations/${moved.code}/checkin`, { method: 'POST' });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.status, 'completada');
+    const again = await api(`/api/lots/UC/reservations/${moved.code}/checkin`, { method: 'POST' });
+    assert.equal(again.status, 200);
+    assert.equal(again.data.alreadyCheckedIn, true);
   });
   await step('heartbeat condicional: sin cambios se envían heartbeats ligeros', async () => {
     const hb = (await api('/api/admin/nodes')).data.nodes.find((x) => x.id === 'UC').heartbeats;
