@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -83,6 +84,20 @@ export async function fetchJson(url, { method = 'GET', body, timeoutMs = 2500, h
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * UUID versión 7 (RFC 9562): 48 bits de tiempo Unix en ms + 74 bits aleatorios.
+ * Se genera sin coordinación entre nodos y queda ordenado por fecha de creación.
+ */
+export function uuidv7() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  let ts = BigInt(Date.now());
+  for (let i = 5; i >= 0; i--) { b[i] = Number(ts & 0xffn); ts >>= 8n; }
+  b[6] = (b[6] & 0x0f) | 0x70; // versión 7
+  b[8] = (b[8] & 0x3f) | 0x80; // variante RFC
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
 export function makeLogger(name) {
