@@ -34,6 +34,9 @@ const GATEWAY_URLS = (process.env.GATEWAY_URLS || process.env.GATEWAY_URL || 'ht
 const GATEWAY_DNS = process.env.GATEWAY_DNS || '';
 const SELF_URL = process.env.SELF_URL || `http://localhost:${PORT}`;
 const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS || 2000);
+// Heartbeat condicional: si nada cambió se envía solo {lotId, epoch, version} (≈100 B) y el
+// snapshot completo (≈2 KB) solo ante cambios o, como respaldo, cada FULL_SYNC_MS.
+const FULL_SYNC_MS = Number(process.env.FULL_SYNC_MS || 30_000);
 const SENSOR_MIN_MS = Number(process.env.SENSOR_MIN_MS || 2500);
 const SENSOR_MAX_MS = Number(process.env.SENSOR_MAX_MS || 6000);
 const GRACE_MIN = Number(process.env.GRACE_MIN || 15); // tolerancia tras la hora de llegada
@@ -177,6 +180,15 @@ async function gatewayTargets() {
 
 let pushing = false;
 let pushAgain = false;
+let lastFull = { epoch: null, version: -1, at: 0 };
+const hbStats = { full: 0, light: 0, bytesFull: 0, bytesLight: 0 };
+
+async function sendTo(target, body) {
+  const headers = NODE_KEY ? signedHeaders(NODE_KEY, LOT_ID, 'POST', '/internal/sync', body) : {};
+  const size = JSON.stringify(body).length;
+  if (body.snapshot) { hbStats.full += 1; hbStats.bytesFull += size; } else { hbStats.light += 1; hbStats.bytesLight += size; }
+  return fetchJson(`${target}/internal/sync`, { method: 'POST', body, headers, timeoutMs: 2000 }).catch(() => null);
+}
 async function pushSnapshot() {
   if (pushing) { pushAgain = true; return; }
   pushing = true;
@@ -188,11 +200,21 @@ async function pushSnapshot() {
         if (Math.random() < 0.6) return; // paquete perdido
         await sleep(rand(300, 2500));    // latencia alta
       }
-      const body = { url: SELF_URL, snapshot: snapshot() };
-      const headers = NODE_KEY ? signedHeaders(NODE_KEY, LOT_ID, 'POST', '/internal/sync', body) : {};
       const targets = await gatewayTargets();
-      await Promise.all(targets.map((g) =>
-        fetchJson(`${g}/internal/sync`, { method: 'POST', body, headers, timeoutMs: 2000 }).catch(() => null)));
+      const now = Date.now();
+      const needFull = state.epoch !== lastFull.epoch || state.version !== lastFull.version || now - lastFull.at > FULL_SYNC_MS;
+      if (needFull) {
+        const snap = snapshot();
+        await Promise.all(targets.map((g) => sendTo(g, { url: SELF_URL, snapshot: snap })));
+        lastFull = { epoch: snap.epoch, version: snap.version, at: now };
+      } else {
+        const light = { url: SELF_URL, heartbeat: { lotId: LOT_ID, epoch: state.epoch, version: state.version } };
+        await Promise.all(targets.map(async (g) => {
+          const r = await sendTo(g, light);
+          // Una réplica nueva (o que perdió un snapshot) pide el estado completo.
+          if (r?.data?.needSnapshot) await sendTo(g, { url: SELF_URL, snapshot: snapshot() });
+        }));
+      }
     } while (pushAgain);
   } finally {
     pushing = false;
@@ -311,7 +333,7 @@ const server = http.createServer(async (req, res) => {
     // simulado (equivale a la consola del operador en sitio).
     if (p.startsWith('/admin/')) {
       if (req.method === 'GET' && p === '/admin/state') {
-        return sendJson(res, 200, { lotId: LOT_ID, mode: networkMode, version: state.version, free: snapshot().free, total: state.spaces.length });
+        return sendJson(res, 200, { lotId: LOT_ID, mode: networkMode, version: state.version, free: snapshot().free, total: state.spaces.length, heartbeats: hbStats });
       }
       if (req.method === 'POST' && p === '/admin/network') {
         const { mode } = await readBody(req);

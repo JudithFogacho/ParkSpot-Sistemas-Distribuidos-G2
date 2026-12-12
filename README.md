@@ -69,6 +69,13 @@ Los nodos envían su snapshot cada 2 s. Según la antigüedad del último heartb
 Se usa el reloj **del gateway** (momento de recepción) para medir la antigüedad, evitando problemas de relojes
 desincronizados entre máquinas.
 
+### 3.3.1 Heartbeat condicional (menos tráfico)
+Si el estado del nodo no cambió desde el último envío, el heartbeat lleva solo `{ lotId, epoch, version }` (≈100 B)
+en lugar del snapshot completo (≈2 KB con 40 espacios). El snapshot completo se envía ante cualquier cambio y, como
+respaldo, cada `FULL_SYNC_MS` (30 s). Si una réplica del gateway recibe un heartbeat ligero de una versión que no
+tiene (porque es nueva, la creó el HPA o perdió un mensaje), responde `needSnapshot: true` y el nodo le envía el estado
+completo en ese momento. El panel `/admin` muestra cuántos heartbeats de cada tipo envió cada nodo y el ahorro.
+
 ### 3.4 Versionado (reloj lógico) y mensajes fuera de orden
 Cada cambio en un nodo incrementa `version`. El gateway descarta un snapshot con versión menor a la que ya tiene
 (un heartbeat atrasado nunca pisa uno más reciente). El campo `epoch` identifica la “vida” del estado, por si se
