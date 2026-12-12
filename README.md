@@ -106,16 +106,28 @@ Cubre el caso en que el nodo sigue enviando heartbeats pero no responde a las pe
 Si el circuito se abre a mitad de los reintentos, la respuesta sigue siendo `504 UNCERTAIN` (la reserva pudo llegar),
 y el cliente reintenta con la misma clave de idempotencia. El estado de cada breaker se ve en el panel `/admin`.
 
-### 3.7 Operación autónoma y reconciliación
+### 3.7 Control de carga (contrapresión)
+- **Limitación de tasa por cliente (token bucket):** cada IP tiene un cubo de `RATE_LIMIT_BURST` (40) fichas que se
+  rellena a `RATE_LIMIT_RPS` (20) fichas/s. Sin fichas, la API responde `429 TOO_MANY_REQUESTS` con `Retry-After`.
+  Detrás de un Ingress de confianza, `TRUST_PROXY=1` usa la IP de `X-Forwarded-For` (con un NodePort, kube-proxy
+  puede ocultar la IP real; ver `externalTrafficPolicy: Local`).
+- **Conexiones SSE acotadas:** máximo `SSE_MAX_PER_IP` (10) por cliente y `SSE_MAX_TOTAL` (2000) por réplica.
+- **Clientes lentos:** si un cliente SSE acumula más de `SSE_MAX_BUFFER` (256 KB) sin leer, se le desconecta; al
+  reconectarse recibe el estado completo, así que no pierde consistencia.
+- **Reservas por usuario:** cada nodo permite como máximo `MAX_ACTIVE_PER_USER` (2) reservas activas por usuario en su
+  estacionamiento (`409 USER_LIMIT`), para que nadie acapare espacios.
+- En el nodo, los envíos de snapshot concurrentes se fusionan en uno solo y los cuerpos están limitados a 1 MB.
+
+### 3.8 Operación autónoma y reconciliación
 Mientras un nodo está desconectado, **sus sensores siguen funcionando** y su estado local sigue cambiando y
 persistiéndose. Al reconectarse envía su snapshot completo y el gateway registra la reconciliación
 (“reconciliado v12 → v31, 19 cambios ocurridos sin conexión”).
 
-### 3.8 Persistencia y recuperación
+### 3.9 Persistencia y recuperación
 Cada nodo guarda su estado en `data/<ID>.json` con **escritura atómica** (archivo temporal + renombrado). Si el proceso
 se detiene, al reiniciar recupera espacios, reservas y claves de idempotencia.
 
-### 3.9 Otras reglas
+### 3.10 Otras reglas
 - Las reservas expiran 15 min después de la hora de llegada si nadie las usa (el espacio se libera).
 - El usuario puede **cancelar** una reserva activa desde la pantalla de confirmación o desde “Mis reservas” en el
   inicio (con confirmación en dos pasos). La cancelación también la decide el nodo dueño: libera el espacio al instante
@@ -170,7 +182,8 @@ npm test
 
 Verifica: registro de nodos, reserva, idempotencia, conflicto (409), 20 reservas concurrentes → 1 ganadora,
 cancelación, nodo offline → 503 sin afectar a los demás, reconexión y reconciliación, circuit breaker (apertura y
-cierre tras la petición de prueba) y modo intermitente sin reservas duplicadas.
+cierre tras la petición de prueba), modo intermitente sin reservas duplicadas, límite de reservas por usuario,
+límite de conexiones SSE y limitación de tasa.
 
 ### Reiniciar los datos
 

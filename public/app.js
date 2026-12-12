@@ -481,7 +481,11 @@ async function submitReservation() {
       location.hash = `#/reserva/${encodeURIComponent(data.code)}`;
       return;
     }
-    if (r.status === 409) {
+    if (r.status === 409 && data.error === 'USER_LIMIT') {
+      toast(esc(data.message), 'error');
+      store.pending = null;
+      store.uncertain = false;
+    } else if (r.status === 409) {
       toast(`${icon('x')} ${esc(data.message || 'El espacio ya no está disponible.')} Otro usuario lo reservó primero.`, 'error');
       const s = d.spaces.find((x) => x.id === spaceId);
       if (s) applySpaces(d.spaces.map((x) => (x.id === spaceId ? { ...x, status: data.currentStatus || 'reservado' } : x)), d.version);
