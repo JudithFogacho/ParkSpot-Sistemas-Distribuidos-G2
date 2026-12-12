@@ -8,24 +8,27 @@ services:
     environment:
       PORT: "3000"
       NODE_URLS: "UC=http://node-uc:4001,CC=http://node-cc:4002,HM=http://node-hm:4003"
+      # Secretos de desarrollo: cámbialos con un archivo .env (NODE_KEYS_SECRET=..., ADMIN_TOKEN=...).
+      NODE_KEYS_SECRET: "${NODE_KEYS_SECRET:-dev-secreto-cambiar}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
     ports: ["3000:3000"]
 
   node-uc:
     build: .
     command: ["node", "src/node/server.js"]
-    environment: { LOT_ID: UC, PORT: "4001", GATEWAY_URLS: "http://gateway:3000", SELF_URL: "http://node-uc:4001", DATA_DIR: /data }
+    environment: { LOT_ID: UC, PORT: "4001", GATEWAY_URLS: "http://gateway:3000", SELF_URL: "http://node-uc:4001", DATA_DIR: /data, NODE_KEYS_SECRET: "${NODE_KEYS_SECRET:-dev-secreto-cambiar}" }
     volumes: ["data-uc:/data"]
 
   node-cc:
     build: .
     command: ["node", "src/node/server.js"]
-    environment: { LOT_ID: CC, PORT: "4002", GATEWAY_URLS: "http://gateway:3000", SELF_URL: "http://node-cc:4002", DATA_DIR: /data }
+    environment: { LOT_ID: CC, PORT: "4002", GATEWAY_URLS: "http://gateway:3000", SELF_URL: "http://node-cc:4002", DATA_DIR: /data, NODE_KEYS_SECRET: "${NODE_KEYS_SECRET:-dev-secreto-cambiar}" }
     volumes: ["data-cc:/data"]
 
   node-hm:
     build: .
     command: ["node", "src/node/server.js"]
-    environment: { LOT_ID: HM, PORT: "4003", GATEWAY_URLS: "http://gateway:3000", SELF_URL: "http://node-hm:4003", DATA_DIR: /data }
+    environment: { LOT_ID: HM, PORT: "4003", GATEWAY_URLS: "http://gateway:3000", SELF_URL: "http://node-hm:4003", DATA_DIR: /data, NODE_KEYS_SECRET: "${NODE_KEYS_SECRET:-dev-secreto-cambiar}" }
     volumes: ["data-hm:/data"]
 
 volumes:

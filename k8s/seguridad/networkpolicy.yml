@@ -1,0 +1,69 @@
+# Segmentación de red (Zero Trust): nada entra a un pod salvo lo permitido explícitamente.
+#
+# OPCIONAL y fuera de la sincronización de Argo CD (la Application usa path: k8s sin recurse,
+# así que esta subcarpeta no se aplica sola). Aplicar a mano:
+#     kubectl apply -f k8s/seguridad/networkpolicy.yml
+# Requiere un CNI que implemente NetworkPolicy de forma fiable, p. ej.:
+#     minikube start --cni=calico
+# Con el kindnet por defecto de nuestro Minikube se probaron en un namespace aparte: el
+# controlador de políticas de kindnet falla ("netlink receive: no such file or directory") y
+# descarta también tráfico permitido (DNS, heartbeats), así que NO se activan por defecto.
+---
+# 1) Denegar por defecto todo el tráfico entrante en el namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: parkspot
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+# 2) El gateway (Deployment y Rollouts) es la única puerta de entrada: acepta tráfico en el 3000.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-ingress
+  namespace: parkspot
+spec:
+  podSelector:
+    matchLabels: { parkspot/role: gateway }
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 3000 }
+---
+# 3) Los nodos de estacionamiento solo aceptan tráfico de los pods del gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-nodes-from-gateway
+  namespace: parkspot
+spec:
+  podSelector:
+    matchLabels: { parkspot/role: node }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { parkspot/role: gateway }
+      ports:
+        - { protocol: TCP, port: 4001 }
+        - { protocol: TCP, port: 4002 }
+        - { protocol: TCP, port: 4003 }
+---
+# 4) Respuestas del DNS del clúster (CoreDNS), por si el CNI no las asocia a la consulta saliente.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-responses
+  namespace: parkspot
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }

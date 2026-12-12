@@ -57,9 +57,23 @@ const MODES = [['online', 'En línea'], ['intermittent', 'Intermitente'], ['offl
 const demo = {};
 let nodes = [];
 
+// Token de administración (si el gateway tiene ADMIN_TOKEN). Se guarda solo durante la sesión del navegador.
+async function adminFetch(url, opts = {}) {
+  const withToken = () => fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${sessionStorage.getItem('ps.admin') || ''}` } });
+  let r = await withToken();
+  if (r.status === 401) {
+    const t = prompt('Token de administración de ParkSpot:');
+    if (t === null) throw new Error('Se requiere el token de administración');
+    sessionStorage.setItem('ps.admin', t.trim());
+    r = await withToken();
+  }
+  return r;
+}
+
 async function load() {
   try {
-    const r = await fetch('/api/admin/nodes');
+    const r = await adminFetch('/api/admin/nodes');
+    if (!r.ok) return;
     const d = await r.json();
     nodes = d.nodes;
     draw();
@@ -87,7 +101,7 @@ function draw() {
       ${demo[n.id] ? `<div class="demo-out">${demo[n.id]}</div>` : ''}
     </div>`).join('');
   document.querySelectorAll('.seg button').forEach((b) => b.onclick = async () => {
-    await fetch(`/api/admin/nodes/${b.dataset.id}/network`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: b.dataset.mode }) });
+    await adminFetch(`/api/admin/nodes/${b.dataset.id}/network`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: b.dataset.mode }) });
     load();
   });
   document.querySelectorAll('[data-demo]').forEach((b) => b.onclick = async () => {
@@ -95,7 +109,7 @@ function draw() {
     demo[id] = 'Enviando ambas solicitudes en paralelo…';
     draw();
     try {
-      const r = await fetch(`/api/admin/nodes/${id}/conflict-demo`, { method: 'POST' });
+      const r = await adminFetch(`/api/admin/nodes/${id}/conflict-demo`, { method: 'POST' });
       const d = await r.json();
       demo[id] = d.results
         ? `Espacio <b>${esc(d.spaceId)}</b>:<br>` + d.results.map((x) => `${x.status === 201 ? '✅' : '❌'} <b>${esc(x.user)}</b> → HTTP ${x.status} · ${esc(x.data?.code || x.data?.message || '')}`).join('<br>')

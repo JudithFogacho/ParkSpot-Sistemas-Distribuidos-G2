@@ -118,16 +118,33 @@ y el cliente reintenta con la misma clave de idempotencia. El estado de cada bre
   estacionamiento (`409 USER_LIMIT`), para que nadie acapare espacios.
 - En el nodo, los envíos de snapshot concurrentes se fusionan en uno solo y los cuerpos están limitados a 1 MB.
 
-### 3.8 Operación autónoma y reconciliación
+### 3.8 Seguridad (Zero Trust)
+Estar dentro de la red no da ningún privilegio:
+- **Autenticación nodo ↔ gateway con HMAC-SHA256.** Cada nodo tiene su propia clave, derivada de un secreto maestro
+  que solo conoce el gateway (`clave(UC) = HMAC(NODE_KEYS_SECRET, "parkspot-node:UC")`). Los heartbeats van firmados
+  (método, ruta, hora y cuerpo) y el gateway rechaza los no firmados (`401`), los de fuera de una ventana de 30 s y los
+  de un nodo que intenta publicar otro estacionamiento (`403`). En sentido inverso, el nodo solo acepta peticiones
+  firmadas por el gateway (salvo `/health`): nadie puede reservar saltándose el gateway.
+- **Contra el envenenamiento del descubrimiento:** las direcciones fijadas en `NODE_URLS` no se pueden cambiar con un
+  heartbeat; sin `NODE_URLS`, solo un heartbeat autenticado puede registrar la dirección de su nodo.
+- **Panel de administración protegido:** con `ADMIN_TOKEN`, `/api/admin/*` exige `Authorization: Bearer <token>` (el
+  panel `/admin` lo pide una vez por sesión del navegador).
+- **Kubernetes:** Secret `parkspot-secrets` generado por `scripts/k8s.sh` (nunca en Git); cada nodo recibe solo su
+  clave; pods sin token de la API (`automountServiceAccountToken: false`), sin root, con sistema de archivos de solo
+  lectura y sin capacidades. Las NetworkPolicy están en `k8s/seguridad/` (opcionales, ver su cabecera).
+- Sin secretos configurados todo funciona igual, pero los procesos avisan de que la autenticación está desactivada
+  (solo para desarrollo). `npm start` genera un secreto nuevo en cada arranque.
+
+### 3.9 Operación autónoma y reconciliación
 Mientras un nodo está desconectado, **sus sensores siguen funcionando** y su estado local sigue cambiando y
 persistiéndose. Al reconectarse envía su snapshot completo y el gateway registra la reconciliación
 (“reconciliado v12 → v31, 19 cambios ocurridos sin conexión”).
 
-### 3.9 Persistencia y recuperación
+### 3.10 Persistencia y recuperación
 Cada nodo guarda su estado en `data/<ID>.json` con **escritura atómica** (archivo temporal + renombrado). Si el proceso
 se detiene, al reiniciar recupera espacios, reservas y claves de idempotencia.
 
-### 3.10 Otras reglas
+### 3.11 Otras reglas
 - Las reservas expiran 15 min después de la hora de llegada si nadie las usa (el espacio se libera).
 - El usuario puede **cancelar** una reserva activa desde la pantalla de confirmación o desde “Mis reservas” en el
   inicio (con confirmación en dos pasos). La cancelación también la decide el nodo dueño: libera el espacio al instante
@@ -173,6 +190,8 @@ LOT_ID=UC GATEWAY_URL=http://IP_DEL_GATEWAY:3000 SELF_URL=http://IP_DE_ESTE_NODO
 ```
 
 En el gateway, indicar dónde está cada nodo con `NODE_URLS=UC=http://IP:4001,CC=http://IP:4002,HM=http://IP:4003`.
+Para autenticar nodos y gateway, dar el mismo `NODE_KEYS_SECRET` al gateway y la clave derivada `NODE_KEY` a cada nodo
+(o, en desarrollo, también `NODE_KEYS_SECRET` al nodo).
 
 ### Pruebas automáticas
 
@@ -183,7 +202,8 @@ npm test
 Verifica: registro de nodos, reserva, idempotencia, conflicto (409), 20 reservas concurrentes → 1 ganadora,
 cancelación, nodo offline → 503 sin afectar a los demás, reconexión y reconciliación, circuit breaker (apertura y
 cierre tras la petición de prueba), modo intermitente sin reservas duplicadas, límite de reservas por usuario,
-límite de conexiones SSE y limitación de tasa.
+límite de conexiones SSE, limitación de tasa y la autenticación (heartbeats sin firma, suplantación de otro
+estacionamiento, reserva directa al nodo y panel sin token).
 
 ### Reiniciar los datos
 
@@ -223,7 +243,9 @@ npm run reset
   un balanceador para eliminar el punto único de fallo.
 - Un nodo no se replica: si su máquina se pierde de forma permanente se pierden sus datos (se podría replicar con un
   esquema líder-seguidor o consenso tipo Raft).
-- Sin autenticación de usuarios (fuera del alcance).
+- Sin autenticación de usuarios finales (se propone OpenID Connect con el proveedor institucional).
+- Sin mTLS: la autenticación entre servicios es por HMAC sobre HTTP; el cifrado en tránsito queda para una malla de
+  servicios (Linkerd o Istio) o TLS en el Ingress.
 - La ubicación del usuario es fija (“Av. Universidad”) y las distancias están configuradas.
 
 ## 8. Estructura
