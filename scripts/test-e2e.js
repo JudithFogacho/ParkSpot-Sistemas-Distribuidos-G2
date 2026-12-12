@@ -223,6 +223,20 @@ try {
     const r = await fetchJson(`http://localhost:${GW}/api/admin/nodes`);
     assert.equal(r.status, 401);
   });
+  await step('coordinación: sin Kubernetes la única réplica es la líder y calcula los SLO', async () => {
+    const c = (await api('/api/cluster')).data;
+    assert.equal(c.mode, 'local');
+    assert.equal(c.isLeader, true);
+    const r = (await api('/api/slo')).data;
+    const reads = r.indicators.find((i) => i.kind === 'read');
+    const reserves = r.indicators.find((i) => i.kind === 'reserve');
+    assert.ok(reads.requests > 10 && reserves.requests > 10, JSON.stringify(r.indicators.map((i) => i.requests)));
+    assert.ok(reads.availability > 0 && reads.p95 > 0);
+  });
+  await step('las métricas internas exigen la firma de otra réplica (401 sin ella)', async () => {
+    const r = await fetchJson(`http://localhost:${GW}/internal/metrics`);
+    assert.equal(r.status, 401);
+  });
   await step('un mismo usuario no puede tener más de 2 reservas activas por estacionamiento (409 USER_LIMIT)', async () => {
     const results = [];
     for (let i = 0; i < 3; i++) results.push(await reserve('HM', await freeSpace('HM'), undefined, 'acaparador'));

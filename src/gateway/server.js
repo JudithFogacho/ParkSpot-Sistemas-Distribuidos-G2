@@ -14,6 +14,9 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import { startLeaderElection } from './leader.js';
+import * as metrics from './metrics.js';
 import {
   loadLots, paths, sendJson, readRaw, fetchJson, makeLogger, sleep,
   deriveNodeKey, signedHeaders, verifySignature, safeEqual,
@@ -45,6 +48,10 @@ const FAULT_RATE = Math.min(1, Math.max(0, Number(process.env.FAULT_RATE || 0)))
 // Seguridad: secreto maestro del que se derivan las claves de cada nodo, y token de administración.
 const NODE_KEYS_SECRET = process.env.NODE_KEYS_SECRET || '';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+// Dirección propia (para que las demás réplicas lleguen a la líder) y Service headless de las réplicas.
+const SELF_URL = `http://${process.env.POD_IP || 'localhost'}:${PORT}`;
+const GATEWAY_PEERS_DNS = process.env.GATEWAY_PEERS_DNS || '';
+const SLO_INTERVAL_MS = Number(process.env.SLO_INTERVAL_MS || 15_000);
 
 const log = makeLogger(`gateway ${GATEWAY_ID}`);
 const lots = loadLots();
@@ -327,6 +334,62 @@ async function getLotDetail(lotId) {
   };
 }
 
+// ── Coordinación entre réplicas: líder e informe de SLO del clúster ──────────
+// Tarea que debe hacerse UNA sola vez en todo el clúster: juntar las métricas de todas
+// las réplicas y evaluar los SLO. Solo la ejecuta la réplica líder.
+const peerKey = NODE_KEYS_SECRET ? deriveNodeKey(NODE_KEYS_SECRET, 'gateway-peer') : '';
+let election = { mode: 'local', isLeader: true, leader: GATEWAY_ID, term: 0 };
+let lastReport = null;
+
+async function peerTargets() {
+  if (!GATEWAY_PEERS_DNS) return [SELF_URL];
+  const [host, port = '3000'] = GATEWAY_PEERS_DNS.split(':');
+  try {
+    const addrs = await dns.lookup(host, { all: true, family: 4 });
+    return addrs.length ? addrs.map((a) => `http://${a.address}:${port}`) : [SELF_URL];
+  } catch {
+    return [SELF_URL];
+  }
+}
+
+async function buildSloReport() {
+  const targets = await peerTargets();
+  const windows = await Promise.all(targets.map(async (t) => {
+    if (t === SELF_URL) return metrics.localWindow();
+    try {
+      const headers = peerKey ? signedHeaders(peerKey, 'gateway', 'GET', '/internal/metrics', undefined) : {};
+      const r = await fetchJson(`${t}/internal/metrics`, { headers, timeoutMs: 1500 });
+      return r.ok ? r.data : null;
+    } catch {
+      return null;
+    }
+  }));
+  const ok = windows.filter(Boolean);
+  const rep = {
+    ...metrics.report(ok), generatedAt: Date.now(),
+    leader: GATEWAY_ID, term: election.term, replicas: ok.length, replicasTotal: targets.length,
+  };
+  for (const ind of rep.indicators) {
+    const before = lastReport?.indicators.find((x) => x.kind === ind.kind);
+    if (before?.met !== false && !ind.met && ind.requests > 0) {
+      logEvent('warn', null, `SLO incumplido (${ind.name}): disponibilidad ${ind.availability?.toFixed(2)} %, p95 ≤ ${ind.p95} ms, p99 ≤ ${ind.p99} ms`);
+    } else if (before?.met === false && ind.met) {
+      logEvent('ok', null, `SLO recuperado (${ind.name})`);
+    }
+  }
+  lastReport = rep;
+  return rep;
+}
+
+setInterval(() => { if (election.isLeader) buildSloReport().catch(() => {}); }, SLO_INTERVAL_MS).unref();
+
+/** Clasifica una petición para los indicadores: lectura, reserva o ninguna. */
+function sliKind(method, p) {
+  if (!p.startsWith('/api/') || p === '/api/events' || p.startsWith('/api/admin/') || p === '/api/slo' || p === '/api/cluster') return null;
+  if (method === 'POST' && /\/reservations$/.test(p)) return 'reserve';
+  return method === 'GET' ? 'read' : null;
+}
+
 // ── Archivos estáticos ───────────────────────────────────────────────────────
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 function serveStatic(req, res, pathname) {
@@ -348,9 +411,46 @@ const server = http.createServer(async (req, res) => {
     const raw = await readRaw(req);
     return raw ? JSON.parse(raw) : {};
   };
+  // Medición para los SLO: latencia y resultado de cada petición de la API pública.
+  const kind = sliKind(req.method, p);
+  if (kind) {
+    const t0 = performance.now();
+    res.on('finish', () => {
+      // Un 503 por estacionamiento sin conexión o circuito abierto es un rechazo por diseño
+      // (se elige consistencia), no una caída del servicio.
+      const ok = res.statusCode < 500 || (kind === 'reserve' && res.statusCode === 503);
+      metrics.record(kind, performance.now() - t0, ok);
+    });
+  }
   try {
     if (p.startsWith('/api/') && p !== '/api/events' && Math.random() < FAULT_RATE) {
       return sendJson(res, 500, { error: 'FALLO_SIMULADO', version: APP_VERSION, pod: GATEWAY_ID });
+    }
+    // Métricas de esta réplica, para que la líder calcule los SLO del clúster.
+    if (req.method === 'GET' && p === '/internal/metrics') {
+      if (peerKey) {
+        const why = verifySignature(peerKey, req, p, '');
+        if (why) return sendJson(res, 401, { error: 'UNAUTHORIZED', message: why });
+      }
+      return sendJson(res, 200, metrics.localWindow());
+    }
+    if (req.method === 'GET' && p === '/api/cluster') {
+      const { mode, isLeader, leader, term } = election;
+      return sendJson(res, 200, { gatewayId: GATEWAY_ID, mode, isLeader, leader, term });
+    }
+    if (req.method === 'GET' && p === '/api/slo') {
+      if (election.isLeader) {
+        const fresh = lastReport && Date.now() - lastReport.generatedAt < 5000;
+        return sendJson(res, 200, fresh ? lastReport : await buildSloReport());
+      }
+      // Las demás réplicas reenvían la consulta a la líder (una sola vez, sin bucles).
+      if (election.leaderUrl && !req.headers['x-parkspot-proxied']) {
+        try {
+          const r = await fetchJson(`${election.leaderUrl}/api/slo`, { headers: { 'X-ParkSpot-Proxied': '1' }, timeoutMs: 2000 });
+          return sendJson(res, r.status, r.data);
+        } catch { /* la líder no responde */ }
+      }
+      return sendJson(res, 503, { error: 'NO_LEADER', message: 'Todavía no hay una réplica líder que calcule los SLO.' });
     }
     if (req.method === 'GET' && p === '/api/version') {
       return sendJson(res, 200, { version: APP_VERSION, pod: GATEWAY_ID });
@@ -516,7 +616,8 @@ const server = http.createServer(async (req, res) => {
         const b = breakers[l.id];
         return { ...lotSummary(l), mode, processUp: mode !== null, url: cache[l.id].url, breaker: { state: b.state, fails: b.fails }, heartbeats };
       }));
-      return sendJson(res, 200, { gatewayId: GATEWAY_ID, nodes, events: events.slice(-80) });
+      const { mode, isLeader, leader, term } = election;
+      return sendJson(res, 200, { gatewayId: GATEWAY_ID, cluster: { mode, isLeader, leader, term }, nodes, events: events.slice(-80) });
     }
 
     m = p.match(/^\/api\/admin\/nodes\/(\w+)\/network$/);
@@ -573,6 +674,26 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 500, { error: 'INTERNAL', message: err.message });
   }
 });
+
+election = startLeaderElection({
+  identity: GATEWAY_ID,
+  url: SELF_URL,
+  log,
+  onChange: (s) => logEvent('info', null, s.isLeader
+    ? `Réplica ${GATEWAY_ID} elegida líder (término ${s.term}): calcula los SLO del clúster`
+    : `Líder actual: ${s.leader ?? 'ninguna'}`),
+});
+
+// Apagado ordenado (en Kubernetes el proceso es el PID 1 y sin esto ignora SIGTERM).
+async function shutdown() {
+  log('Apagando: se libera el liderazgo y se cierran las conexiones');
+  await election.release?.();
+  for (const c of sseClients) c.end();
+  server.close();
+  setTimeout(() => process.exit(0), 300).unref();
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 
 server.listen(PORT, HOST, () => {
   log(`Gateway escuchando en http://localhost:${PORT} · nodos: ${Object.entries(nodeUrls).map(([k, v]) => `${k}=${v}`).join(', ')}`);
