@@ -7,25 +7,27 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { loadLots, fetchJson, sleep } from '../src/shared/util.js';
+import { loadLots, fetchJson, sleep, signedHeaders, deriveNodeKey } from '../src/shared/util.js';
 
 const GW = 3900;
+const SECRET = crypto.randomBytes(16).toString('hex');
+const ADMIN = 'token-de-prueba';
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parkspot-test-'));
 const lots = loadLots();
 const procs = [];
 const nodePort = (i) => 4900 + i;
 
-const start = (script, env) => procs.push(spawn(process.execPath, [script], { env: { ...process.env, DATA_DIR: dataDir, ...env }, stdio: 'ignore' }));
+const start = (script, env) => procs.push(spawn(process.execPath, [script], { env: { ...process.env, DATA_DIR: dataDir, NODE_KEYS_SECRET: SECRET, ...env }, stdio: 'ignore' }));
 start('src/gateway/server.js', {
   PORT: String(GW), ONLINE_MS: '3000', STALE_MS: '6000',
-  FORWARD_TIMEOUT_MS: '800', SSE_MAX_PER_IP: '3', BREAKER_FAILS: '3', BREAKER_OPEN_MS: '2000',
+  FORWARD_TIMEOUT_MS: '800', SSE_MAX_PER_IP: '3', ADMIN_TOKEN: ADMIN, BREAKER_FAILS: '3', BREAKER_OPEN_MS: '2000',
   NODE_URLS: lots.map((l, i) => `${l.id}=http://localhost:${nodePort(i)}`).join(','),
 });
 lots.forEach((l, i) => start('src/node/server.js', {
   LOT_ID: l.id, PORT: String(nodePort(i)), GATEWAY_URL: `http://localhost:${GW}`, HEARTBEAT_MS: '1000',
 }));
 
-const api = (p, o) => fetchJson(`http://localhost:${GW}${p}`, { timeoutMs: 15000, ...o });
+const api = (p, o = {}) => fetchJson(`http://localhost:${GW}${p}`, { timeoutMs: 15000, ...o, headers: { Authorization: `Bearer ${ADMIN}`, ...o.headers } });
 const reserve = (lot, spaceId, key = crypto.randomUUID(), userId = `test-${crypto.randomUUID().slice(0, 8)}`) =>
   api(`/api/lots/${lot}/reservations`, { method: 'POST', body: { spaceId, arrivalTime: Date.now() + 1800_000, userId, idempotencyKey: key } });
 const freeSpace = async (lot) => (await api(`/api/lots/${lot}`)).data.spaces.find((s) => s.status === 'libre').id;
@@ -150,6 +152,28 @@ try {
     const perSpace = new Set(active.map((r) => r.spaceId));
     assert.equal(perSpace.size, active.length, 'no puede haber 2 reservas activas en un mismo espacio');
     assert.ok(outcomes.every((s) => [200, 201, 409, 503].includes(s)), `resultados: ${outcomes}`);
+  });
+  await step('seguridad: un heartbeat sin firma se rechaza (401) y no cambia la dirección del nodo', async () => {
+    const snap = (await api('/api/lots/UC')).data;
+    const r = await api('/internal/sync', { method: 'POST', body: { url: 'http://atacante:9999', snapshot: { lotId: 'UC', epoch: 'x', version: 1e9, spaces: [], free: 99, total: 99 } } });
+    assert.equal(r.status, 401);
+    const n = (await api('/api/admin/nodes')).data.nodes.find((x) => x.id === 'UC');
+    assert.notEqual(n.url, 'http://atacante:9999');
+    assert.equal((await api('/api/lots/UC')).data.total, snap.total);
+  });
+  await step('seguridad: un nodo no puede publicar datos de otro estacionamiento (403)', async () => {
+    const body = { snapshot: { lotId: 'CC', epoch: 'x', version: 1e9, spaces: [], free: 0, total: 0 } };
+    const headers = signedHeaders(deriveNodeKey(SECRET, 'UC'), 'UC', 'POST', '/internal/sync', body);
+    const r = await api('/internal/sync', { method: 'POST', body, headers });
+    assert.equal(r.status, 403);
+  });
+  await step('seguridad: reservar directamente en el nodo sin la firma del gateway → 401', async () => {
+    const r = await fetchJson(`http://localhost:${nodePort(0)}/reservations`, { method: 'POST', body: { spaceId: 'A01', userId: 'intruso' } });
+    assert.equal(r.status, 401);
+  });
+  await step('seguridad: el panel de administración exige el token (401 sin él)', async () => {
+    const r = await fetchJson(`http://localhost:${GW}/api/admin/nodes`);
+    assert.equal(r.status, 401);
   });
   await step('un mismo usuario no puede tener más de 2 reservas activas por estacionamiento (409 USER_LIMIT)', async () => {
     const results = [];

@@ -19,7 +19,15 @@ spec:
       labels:
         app: parkspot
         component: gateway
+        parkspot/role: gateway   # usado por las NetworkPolicy
     spec:
+      automountServiceAccountToken: false   # el pod no necesita hablar con la API de Kubernetes
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000      # usuario "node" de la imagen node:alpine
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: gateway
           image: parkspot:1.0.0
@@ -37,6 +45,16 @@ spec:
                   fieldPath: metadata.name
             - name: NODE_URLS
               value: "UC=http://parkspot-node-uc:4001,CC=http://parkspot-node-cc:4002,HM=http://parkspot-node-hm:4003"
+            - name: NODE_KEYS_SECRET   # secreto maestro de las claves de los nodos (Secret creado por scripts/k8s.sh)
+              valueFrom:
+                secretKeyRef: { name: parkspot-secrets, key: node-keys-secret, optional: true }
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef: { name: parkspot-secrets, key: admin-token, optional: true }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           resources:
             requests:
               cpu: 100m

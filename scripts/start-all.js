@@ -2,7 +2,8 @@
 // Cada proceso es independiente (puerto, memoria y archivo de datos propios),
 // por lo que se puede detener uno solo para simular una caída real.
 import { spawn } from 'node:child_process';
-import { loadLots } from '../src/shared/util.js';
+import crypto from 'node:crypto';
+import { loadLots, deriveNodeKey } from '../src/shared/util.js';
 
 const colors = ['\x1b[36m', '\x1b[35m', '\x1b[33m', '\x1b[32m'];
 const reset = '\x1b[0m';
@@ -18,8 +19,12 @@ function run(name, script, env, color) {
   children.push(child);
 }
 
-run('gateway', 'src/gateway/server.js', { PORT: '3000' }, colors[3]);
-loadLots().forEach((l, i) => run(`nodo-${l.id}`, 'src/node/server.js', { LOT_ID: l.id, PORT: String(l.port) }, colors[i % 3]));
+// Secreto maestro para autenticar nodos ↔ gateway (uno nuevo en cada arranque, salvo que se fije por entorno).
+const NODE_KEYS_SECRET = process.env.NODE_KEYS_SECRET || crypto.randomBytes(32).toString('hex');
+const lots = loadLots();
+run('gateway', 'src/gateway/server.js', { PORT: '3000', NODE_KEYS_SECRET }, colors[3]);
+// Cada nodo recibe solo SU clave derivada, no el secreto maestro.
+lots.forEach((l, i) => run(`nodo-${l.id}`, 'src/node/server.js', { LOT_ID: l.id, PORT: String(l.port), NODE_KEYS_SECRET: '', NODE_KEY: deriveNodeKey(NODE_KEYS_SECRET, l.id) }, colors[i % 3]));
 
 console.log('\n  ➜ Aplicación:          http://localhost:3000');
 console.log('  ➜ Panel de simulación: http://localhost:3000/admin\n');

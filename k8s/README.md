@@ -22,6 +22,15 @@ Opciones: `up --rebuild` reconstruye las imágenes, `up --reset` deja los Rollou
 | `hpa.yml` | HPA `autoscaling/v2`: mín. 2, máx. 5 réplicas, objetivo 50 % de CPU sobre el Deployment `parkspot-gateway`. |
 | `nodes.yml` | Los tres nodos de estacionamiento (UC, CC, HM): Deployment + Service ClusterIP + PVC cada uno. |
 | `namespace.yml` | Namespace `parkspot`. |
+| `seguridad/networkpolicy.yml` | **Opcional, no lo sincroniza Argo CD.** Denegación por defecto; solo el gateway recibe tráfico externo y solo el gateway habla con los nodos. Requiere un CNI con NetworkPolicy fiable (`minikube start --cni=calico`). |
+
+**Secret `parkspot-secrets`:** lo crea `scripts/k8s.sh` la primera vez (no está en Git). Contiene el secreto maestro
+de las claves de los nodos, la clave derivada de cada nodo y el token del panel `/admin`. Los pods lo leen con
+`optional: true`, así que sin el Secret la aplicación arranca igual, sin autenticación. Token del panel:
+
+```bash
+kubectl -n parkspot get secret parkspot-secrets -o jsonpath='{.data.admin-token}' | base64 -d; echo
+```
 | `../argocd/application.yml` | Application de Argo CD (fuera de `k8s/` para que no se sincronice a sí misma). |
 
 **Réplicas del gateway y estado:** el gateway guarda en memoria los snapshots que le envían los

@@ -27,8 +27,15 @@ spec:
     matchLabels: { app: parkspot, component: node, lot: uc }
   template:
     metadata:
-      labels: { app: parkspot, component: node, lot: uc }
+      labels: { app: parkspot, component: node, lot: uc, parkspot/role: node }
     spec:
+      automountServiceAccountToken: false   # el pod no necesita hablar con la API de Kubernetes
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000      # usuario "node" de la imagen node:alpine
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: node
           image: parkspot:1.0.0
@@ -44,9 +51,16 @@ spec:
             - { name: SELF_URL, value: "http://parkspot-node-uc:4001" }
             - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000,parkspot-canary-headless:3000,parkspot-bluegreen-headless:3000" }
             - { name: GATEWAY_URLS, value: "http://parkspot-gateway" }
+            - name: NODE_KEY     # clave propia de este nodo (solo la suya, no el secreto maestro)
+              valueFrom:
+                secretKeyRef: { name: parkspot-secrets, key: node-key-uc, optional: true }
           resources:
             requests: { cpu: 50m, memory: 64Mi }
             limits: { cpu: 250m, memory: 192Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           volumeMounts:
             - { name: data, mountPath: /data }
       volumes:
@@ -92,8 +106,15 @@ spec:
     matchLabels: { app: parkspot, component: node, lot: cc }
   template:
     metadata:
-      labels: { app: parkspot, component: node, lot: cc }
+      labels: { app: parkspot, component: node, lot: cc, parkspot/role: node }
     spec:
+      automountServiceAccountToken: false   # el pod no necesita hablar con la API de Kubernetes
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000      # usuario "node" de la imagen node:alpine
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: node
           image: parkspot:1.0.0
@@ -109,9 +130,16 @@ spec:
             - { name: SELF_URL, value: "http://parkspot-node-cc:4002" }
             - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000,parkspot-canary-headless:3000,parkspot-bluegreen-headless:3000" }
             - { name: GATEWAY_URLS, value: "http://parkspot-gateway" }
+            - name: NODE_KEY     # clave propia de este nodo (solo la suya, no el secreto maestro)
+              valueFrom:
+                secretKeyRef: { name: parkspot-secrets, key: node-key-cc, optional: true }
           resources:
             requests: { cpu: 50m, memory: 64Mi }
             limits: { cpu: 250m, memory: 192Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           volumeMounts:
             - { name: data, mountPath: /data }
       volumes:
@@ -157,8 +185,15 @@ spec:
     matchLabels: { app: parkspot, component: node, lot: hm }
   template:
     metadata:
-      labels: { app: parkspot, component: node, lot: hm }
+      labels: { app: parkspot, component: node, lot: hm, parkspot/role: node }
     spec:
+      automountServiceAccountToken: false   # el pod no necesita hablar con la API de Kubernetes
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000      # usuario "node" de la imagen node:alpine
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: node
           image: parkspot:1.0.0
@@ -174,9 +209,16 @@ spec:
             - { name: SELF_URL, value: "http://parkspot-node-hm:4003" }
             - { name: GATEWAY_DNS, value: "parkspot-gateway-headless:3000,parkspot-canary-headless:3000,parkspot-bluegreen-headless:3000" }
             - { name: GATEWAY_URLS, value: "http://parkspot-gateway" }
+            - name: NODE_KEY     # clave propia de este nodo (solo la suya, no el secreto maestro)
+              valueFrom:
+                secretKeyRef: { name: parkspot-secrets, key: node-key-hm, optional: true }
           resources:
             requests: { cpu: 50m, memory: 64Mi }
             limits: { cpu: 250m, memory: 192Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           volumeMounts:
             - { name: data, mountPath: /data }
       volumes:

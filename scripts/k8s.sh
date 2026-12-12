@@ -45,6 +45,31 @@ build_image() {
   ok "Imagen parkspot:$version cargada en Minikube"
 }
 
+# Clave de un nodo derivada del secreto maestro: HMAC-SHA256(maestro, "parkspot-node:<ID>")
+# (la misma derivación que src/shared/util.js → deriveNodeKey).
+derive_key() { printf 'parkspot-node:%s' "$2" | openssl dgst -sha256 -hmac "$1" | awk '{print $NF}'; }
+
+# Crea el Secret parkspot-secrets si no existe. Nunca se guarda en Git: lo genera cada clúster.
+ensure_secrets() {
+  kubectl get namespace $NS >/dev/null 2>&1 || kubectl create namespace $NS >/dev/null
+  if kubectl -n $NS get secret parkspot-secrets >/dev/null 2>&1; then ok "Secret parkspot-secrets ya existe"; return; fi
+  need openssl
+  local master admin
+  master=$(openssl rand -hex 32)
+  admin=$(openssl rand -hex 16)
+  kubectl -n $NS create secret generic parkspot-secrets \
+    --from-literal=node-keys-secret="$master" \
+    --from-literal=admin-token="$admin" \
+    --from-literal=node-key-uc="$(derive_key "$master" UC)" \
+    --from-literal=node-key-cc="$(derive_key "$master" CC)" \
+    --from-literal=node-key-hm="$(derive_key "$master" HM)" >/dev/null
+  ok "Secret parkspot-secrets creado (claves de los nodos y token de administración)"
+  # Si la aplicación ya estaba desplegada, se reinicia para que lea las claves nuevas.
+  for d in parkspot-gateway parkspot-node-uc parkspot-node-cc parkspot-node-hm; do
+    kubectl -n $NS rollout restart deploy/$d >/dev/null 2>&1 || true
+  done
+}
+
 up() {
   local rebuild=false reset=false
   for arg in "$@"; do
@@ -63,6 +88,7 @@ up() {
   blue "2/7 Minikube"
   if minikube status >/dev/null 2>&1; then ok "Minikube ya está en marcha"; else minikube start; fi
   kubectl config use-context minikube >/dev/null
+  ensure_secrets
 
   blue "3/7 Metrics Server (para el HPA)"
   minikube addons enable metrics-server >/dev/null && ok "metrics-server habilitado"
@@ -126,6 +152,7 @@ up() {
  Argo CD                https://localhost:$ARGOCD_PORT   (usuario: admin)
    contraseña:          kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
  Argo Rollouts          http://localhost:$ROLLOUTS_PORT/rollouts/$NS
+ Token del panel /admin: kubectl -n $NS get secret parkspot-secrets -o jsonpath='{.data.admin-token}' | base64 -d; echo
 
  Aplicación (NodePort en $ip; en macOS ábrelos con 'minikube service <nombre> -n $NS'):
    parkspot-gateway            :30090  Deployment + HPA (Argo CD)

@@ -14,7 +14,10 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { loadLots, paths, sendJson, readBody, fetchJson, makeLogger, sleep } from '../shared/util.js';
+import {
+  loadLots, paths, sendJson, readRaw, fetchJson, makeLogger, sleep,
+  deriveNodeKey, signedHeaders, verifySignature, safeEqual,
+} from '../shared/util.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -39,14 +42,29 @@ const APP_VERSION = process.env.APP_VERSION || '1.0.0';
 // Simulación de un defecto en una versión nueva: fracción de peticiones /api/* que fallan con 500.
 const FAULT_RATE = Math.min(1, Math.max(0, Number(process.env.FAULT_RATE || 0)));
 
+// Seguridad: secreto maestro del que se derivan las claves de cada nodo, y token de administración.
+const NODE_KEYS_SECRET = process.env.NODE_KEYS_SECRET || '';
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+
 const log = makeLogger(`gateway ${GATEWAY_ID}`);
 const lots = loadLots();
+const nodeKeys = Object.fromEntries(lots.map((l) => [l.id, NODE_KEYS_SECRET ? deriveNodeKey(NODE_KEYS_SECRET, l.id) : '']));
 
 // URL de cada nodo. Por defecto localhost:<port>; en Docker se pasa NODE_URLS=UC=http://node-uc:4001,...
 const nodeUrls = Object.fromEntries(lots.map((l) => [l.id, `http://localhost:${l.port}`]));
+// Las direcciones configuradas explícitamente quedan "fijadas": un heartbeat no puede cambiarlas
+// (evita el envenenamiento del descubrimiento: desviar reservas a un servidor falso).
+const pinnedUrls = new Set();
 for (const pair of (process.env.NODE_URLS || '').split(',').filter(Boolean)) {
   const [id, url] = pair.split('=');
   nodeUrls[id.trim().toUpperCase()] = url.trim();
+  pinnedUrls.add(id.trim().toUpperCase());
+}
+
+/** Petición al nodo dueño, firmada con su clave para que el nodo pueda verificar que viene del gateway. */
+function nodeFetch(lotId, pathName, { method = 'GET', body, timeoutMs } = {}) {
+  const headers = nodeKeys[lotId] ? signedHeaders(nodeKeys[lotId], 'gateway', method, pathName, body) : {};
+  return fetchJson(`${cache[lotId].url}${pathName}`, { method, body, headers, timeoutMs });
 }
 
 // Caché: lotId -> { snapshot, lastSeen, url }
@@ -160,7 +178,10 @@ function acceptSnapshot(lotId, snap, url) {
   const wasStatus = statusOf(lotId);
   c.snapshot = snap;
   c.lastSeen = Date.now();
-  if (url) c.url = url;
+  if (url && !pinnedUrls.has(lotId) && url !== c.url) {
+    logEvent('info', lotId, `Dirección del nodo registrada: ${url}`);
+    c.url = url;
+  }
   if (wasStatus === 'offline' && prev) {
     logEvent('ok', lotId, `Reconexión: reconciliado v${prev.version} → v${snap.version} (${snap.version - prev.version} cambios ocurridos sin conexión)`);
   } else if (!prev) {
@@ -245,7 +266,7 @@ async function forwardWithRetry(lotId, pathName, options, label) {
     // attempted = true: algún intento anterior pudo llegar al nodo (resultado incierto).
     if (!breakerAllows(lotId)) throw Object.assign(new CircuitOpenError(lotId), { attempted: attempt > 1 });
     try {
-      const r = await fetchJson(`${cache[lotId].url}${pathName}`, { ...options, timeoutMs: FORWARD_TIMEOUT_MS });
+      const r = await nodeFetch(lotId, pathName, { ...options, timeoutMs: FORWARD_TIMEOUT_MS });
       // Un 5xx del nodo también cuenta como fallo; 2xx/4xx significan que el nodo está sano.
       if (r.status >= 500) throw Object.assign(new Error(`HTTP ${r.status}`), { code: 'SERVER_ERROR' });
       breakerSuccess(lotId);
@@ -278,7 +299,7 @@ async function getLotDetail(lotId) {
   let source = 'cache';
   if (statusOf(lotId) !== 'offline' && breakers[lotId].state === 'closed') {
     try {
-      const r = await fetchJson(`${cache[lotId].url}/snapshot`, { timeoutMs: 1500 });
+      const r = await nodeFetch(lotId, '/snapshot', { timeoutMs: 1500 });
       if (r.ok) {
         acceptSnapshot(lotId, r.data);
         source = 'node';
@@ -311,6 +332,10 @@ function serveStatic(req, res, pathname) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
+  const readBody = async () => {
+    const raw = await readRaw(req);
+    return raw ? JSON.parse(raw) : {};
+  };
   try {
     if (p.startsWith('/api/') && p !== '/api/events' && Math.random() < FAULT_RATE) {
       return sendJson(res, 500, { error: 'FALLO_SIMULADO', version: APP_VERSION, pod: GATEWAY_ID });
@@ -320,8 +345,22 @@ const server = http.createServer(async (req, res) => {
     }
     // Heartbeat de un nodo
     if (req.method === 'POST' && p === '/internal/sync') {
-      const { snapshot, url: nodeUrl } = await readBody(req);
+      const raw = await readRaw(req);
+      const keyId = String(req.headers['x-parkspot-key'] || '').toUpperCase();
+      if (NODE_KEYS_SECRET) {
+        // El heartbeat debe estar firmado con la clave del nodo que dice ser.
+        const why = !nodeKeys[keyId] ? 'nodo desconocido' : verifySignature(nodeKeys[keyId], req, p, raw);
+        if (why) {
+          logEvent('error', nodeKeys[keyId] ? keyId : null, `Heartbeat rechazado (${why}) desde ${clientIp(req)}`);
+          return sendJson(res, 401, { error: 'UNAUTHORIZED', message: why });
+        }
+      }
+      const { snapshot, url: nodeUrl } = JSON.parse(raw || '{}');
       if (!snapshot?.lotId || !cache[snapshot.lotId]) return sendJson(res, 400, { error: 'lotId desconocido' });
+      if (NODE_KEYS_SECRET && snapshot.lotId !== keyId) {
+        logEvent('error', keyId, `Heartbeat rechazado: el nodo ${keyId} intentó publicar datos de ${snapshot.lotId}`);
+        return sendJson(res, 403, { error: 'FORBIDDEN', message: 'Un nodo solo puede publicar su propio estacionamiento.' });
+      }
       if (acceptSnapshot(snapshot.lotId, snapshot, nodeUrl)) {
         broadcast('lot', { id: snapshot.lotId, version: snapshot.version, spaces: snapshot.spaces });
         broadcast('lots', allSummaries());
@@ -368,7 +407,7 @@ const server = http.createServer(async (req, res) => {
     if (m && req.method === 'POST') {
       const id = m[1].toUpperCase();
       if (!cache[id]) return sendJson(res, 404, { error: 'NOT_FOUND' });
-      const body = await readBody(req);
+      const body = await readBody();
       if (!body.spaceId) return sendJson(res, 400, { error: 'BAD_REQUEST', message: 'Falta spaceId' });
       // La clave puede llegar en el cuerpo o en la cabecera estándar Idempotency-Key.
       body.idempotencyKey ||= req.headers['idempotency-key'] || crypto.randomUUID();
@@ -416,12 +455,19 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // ── Panel de simulación ──
+    // ── Panel de simulación (requiere ADMIN_TOKEN si está configurado) ──
+    if (p.startsWith('/api/admin/') && ADMIN_TOKEN) {
+      const given = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      if (!safeEqual(given, ADMIN_TOKEN)) {
+        res.setHeader('WWW-Authenticate', 'Bearer realm="parkspot-admin"');
+        return sendJson(res, 401, { error: 'UNAUTHORIZED', message: 'Se requiere el token de administración.' });
+      }
+    }
     if (req.method === 'GET' && p === '/api/admin/nodes') {
       const nodes = await Promise.all(lots.map(async (l) => {
         let mode = null;
         try {
-          const r = await fetchJson(`${nodeUrls[l.id]}/admin/state`, { timeoutMs: 800 });
+          const r = await nodeFetch(l.id, '/admin/state', { timeoutMs: 800 });
           mode = r.data?.mode ?? null;
         } catch { /* proceso caído */ }
         const b = breakers[l.id];
@@ -433,9 +479,10 @@ const server = http.createServer(async (req, res) => {
     m = p.match(/^\/api\/admin\/nodes\/(\w+)\/network$/);
     if (m && req.method === 'POST') {
       const id = m[1].toUpperCase();
-      const { mode } = await readBody(req);
+      if (!cache[id]) return sendJson(res, 404, { error: 'NOT_FOUND' });
+      const { mode } = await readBody();
       try {
-        const r = await fetchJson(`${nodeUrls[id]}/admin/network`, { method: 'POST', body: { mode }, timeoutMs: 1500 });
+        const r = await nodeFetch(id, '/admin/network', { method: 'POST', body: { mode }, timeoutMs: 1500 });
         logEvent('info', id, `Simulación: red del nodo cambiada a "${mode}"`);
         return sendJson(res, r.status, r.data);
       } catch {
@@ -472,4 +519,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   log(`Gateway escuchando en http://localhost:${PORT} · nodos: ${Object.entries(nodeUrls).map(([k, v]) => `${k}=${v}`).join(', ')}`);
+  if (!NODE_KEYS_SECRET) log('AVISO: sin NODE_KEYS_SECRET, los heartbeats no se autentican (solo para desarrollo).');
+  if (!ADMIN_TOKEN) log('AVISO: sin ADMIN_TOKEN, el panel de administración es público (solo para desarrollo).');
 });

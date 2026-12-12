@@ -13,7 +13,8 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import {
-  loadLots, paths, sendJson, readBody, fetchJson, makeLogger, writeJsonAtomic, sleep, rand, uuidv7,
+  loadLots, paths, sendJson, readRaw, fetchJson, makeLogger, writeJsonAtomic, sleep, rand, uuidv7,
+  deriveNodeKey, signedHeaders, verifySignature,
 } from '../shared/util.js';
 
 const LOT_ID = (process.env.LOT_ID || 'UC').toUpperCase();
@@ -42,6 +43,10 @@ const GRACE_MIN = Number(process.env.GRACE_MIN || 15); // tolerancia tras la hor
 const MAX_ACTIVE_PER_USER = Number(process.env.MAX_ACTIVE_PER_USER || 2);
 const IDEMPOTENCY_TTL_MS = Number(process.env.IDEMPOTENCY_TTL_MS || 24 * 3600_000);
 const DATA_FILE = path.join(paths.data, `${LOT_ID}.json`);
+// Clave de este nodo para firmar heartbeats y verificar las peticiones del gateway.
+// En Kubernetes llega ya derivada (NODE_KEY); en desarrollo puede derivarse del maestro.
+const NODE_KEY = process.env.NODE_KEY
+  || (process.env.NODE_KEYS_SECRET ? deriveNodeKey(process.env.NODE_KEYS_SECRET, LOT_ID) : '');
 
 const log = makeLogger(`nodo ${LOT_ID}`);
 
@@ -184,9 +189,10 @@ async function pushSnapshot() {
         await sleep(rand(300, 2500));    // latencia alta
       }
       const body = { url: SELF_URL, snapshot: snapshot() };
+      const headers = NODE_KEY ? signedHeaders(NODE_KEY, LOT_ID, 'POST', '/internal/sync', body) : {};
       const targets = await gatewayTargets();
       await Promise.all(targets.map((g) =>
-        fetchJson(`${g}/internal/sync`, { method: 'POST', body, timeoutMs: 2000 }).catch(() => null)));
+        fetchJson(`${g}/internal/sync`, { method: 'POST', body, headers, timeoutMs: 2000 }).catch(() => null)));
     } while (pushAgain);
   } finally {
     pushing = false;
@@ -286,6 +292,21 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
 
   try {
+    if (req.method === 'GET' && p === '/health') {
+      return sendJson(res, 200, { lotId: LOT_ID, version: state.version, mode: networkMode });
+    }
+    // Zero Trust: estar dentro de la red no basta. Toda petición (salvo /health, usada por
+    // las sondas) debe venir firmada por el gateway con la clave de este nodo.
+    const raw = await readRaw(req);
+    if (NODE_KEY) {
+      const why = verifySignature(NODE_KEY, req, p, raw);
+      if (why) {
+        log(`Petición rechazada ${req.method} ${p}: ${why}`);
+        return sendJson(res, 401, { error: 'UNAUTHORIZED', message: why });
+      }
+    }
+    const readBody = async () => (raw ? JSON.parse(raw) : {});
+
     // Canal de administración "fuera de banda": no se ve afectado por el fallo
     // simulado (equivale a la consola del operador en sitio).
     if (p.startsWith('/admin/')) {
@@ -315,9 +336,6 @@ const server = http.createServer(async (req, res) => {
       await sleep(rand(200, 1500));
     }
 
-    if (req.method === 'GET' && p === '/health') {
-      return sendJson(res, 200, { lotId: LOT_ID, version: state.version, mode: networkMode });
-    }
     if (req.method === 'GET' && p === '/snapshot') {
       return sendJson(res, 200, snapshot());
     }
@@ -350,6 +368,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   log(`${lot.name} escuchando en ${SELF_URL} · gateway(s): ${GATEWAY_URLS.join(', ')} · modo ${networkMode}`);
+  if (!NODE_KEY) log('AVISO: sin NODE_KEY, la autenticación con el gateway está desactivada (solo para desarrollo).');
   setInterval(pushSnapshot, HEARTBEAT_MS);
   setInterval(expireReservations, 10_000);
   setTimeout(sensorTick, rand(SENSOR_MIN_MS, SENSOR_MAX_MS));
